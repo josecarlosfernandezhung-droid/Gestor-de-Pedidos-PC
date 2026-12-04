@@ -1539,7 +1539,9 @@ function Armar-TicketsAxis($filas) {
         try { $dt = [datetime]::ParseExact($fmax, "yyyy-MM-dd HH:mm:ss", $inv) } catch { $dt = $null }
         if ($null -eq $dt) { continue }
         $mapa = Juntar-CantidadesPorSku $g 'sku' 'qty'
-        [void]$res.Add([pscustomobject]@{ acct = [string]$g[0].acct; fecha = $dt; total = [math]::Round($tot, 2); mapa = $mapa; firma = (Firma-Items $mapa); usado = $false; parecidaA = $null })
+        $lineasTk = New-Object System.Collections.ArrayList
+        foreach ($fg2 in $g) { [void]$lineasTk.Add([pscustomobject]@{ sku = [string]$fg2.sku; qty = [double]$fg2.qty; precio = [double]$fg2.precio }) }
+        [void]$res.Add([pscustomobject]@{ acct = [string]$g[0].acct; fecha = $dt; total = [math]::Round($tot, 2); mapa = $mapa; firma = (Firma-Items $mapa); usado = $false; parecidaA = $null; lineas = @($lineasTk) })
     }
     return @($res)
 }
@@ -1578,7 +1580,7 @@ function Calcular-CierreDia([int]$dias) {
         $monto = 0.0
         try { if ($p.totalCobrado) { $monto = [double]$p.totalCobrado } else { $monto = [double]$p.totalProductos } } catch { $monto = 0.0 }
         $mapaP = Juntar-CantidadesPorSku $p.items 'sku' 'cantidad'
-        [void]$pedidos.Add([pscustomobject]@{ id = $p.id; vendedor = [string]$p.vendedor; h = $h; monto = $monto; mapa = $mapaP; firma = (Firma-Items $mapaP) })
+        [void]$pedidos.Add([pscustomobject]@{ id = $p.id; vendedor = [string]$p.vendedor; h = $h; monto = $monto; mapa = $mapaP; firma = (Firma-Items $mapaP); items = @($p.items) })
     }
 
     # Ventas agrupadas por productos: pedido y venta cuadran si tienen exactamente los mismos productos y cantidades
@@ -1655,25 +1657,82 @@ function Calcular-CierreDia([int]$dias) {
     $soloTotal = 0.0
     $soloFilas = New-Object System.Collections.ArrayList
     $axisTotal = 0.0
+    $dobleN = 0
+    $dobleTotal = 0.0
+    $inv2 = [System.Globalization.CultureInfo]::InvariantCulture
+    # Desglose por producto (como el "desglose de ventas de mercancias" de AxisPOS): cantidad en AxisPOS contra cantidad en la aplicacion.
+    $des = @{}
+    $nuevoDes = { param($sk, $nm) return @{ sku = $sk; nombre = $nm; axis = 0.0; app = 0.0; solo = 0.0; falta = 0.0; impAxis = 0.0; impApp = 0.0 } }
     foreach ($tk in $tickets) {
         $axisTotal = $axisTotal + [double]$tk.total
+        $lineasDet = New-Object System.Collections.ArrayList
+        foreach ($ln in @($tk.lineas)) {
+            $sk = [string]$ln.sku
+            $nmL = $sk
+            if ($nombres.ContainsKey($sk)) { $nmL = [string]$nombres[$sk] }
+            if (-not $des.ContainsKey($sk)) { $des[$sk] = & $nuevoDes $sk $nmL }
+            $des[$sk].axis = [double]$des[$sk].axis + [double]$ln.qty
+            $des[$sk].impAxis = [double]$des[$sk].impAxis + ([double]$ln.qty * [double]$ln.precio)
+            if (-not $tk.usado) { $des[$sk].solo = [double]$des[$sk].solo + [double]$ln.qty }
+            [void]$lineasDet.Add([pscustomobject]@{ sku = $sk; nombre = $nmL; cantidad = [math]::Round([double]$ln.qty, 4); precio = [math]::Round([double]$ln.precio, 2) })
+        }
         if (-not $tk.usado) {
             $soloN = $soloN + 1
             $soloTotal = $soloTotal + [double]$tk.total
-            [void]$soloFilas.Add([pscustomobject]@{ acct = $tk.acct; hora = $tk.fecha.ToString("yyyy-MM-dd HH:mm"); total = $tk.total; detalle = (Resumen-MapaProductos $tk.mapa $nombres) })
+            # Posible venta pasada dos veces: otra venta de AxisPOS con exactamente los mismos productos y cantidades en 30 minutos.
+            $dobleDe = ""
+            if ($tk.firma -and $porFirma.ContainsKey($tk.firma)) {
+                foreach ($otro in $porFirma[$tk.firma]) {
+                    if ([string]$otro.acct -eq [string]$tk.acct) { continue }
+                    if ([math]::Abs(($otro.fecha - $tk.fecha).TotalMinutes) -le 30) { $dobleDe = [string]$otro.acct; break }
+                }
+            }
+            if ($dobleDe) { $dobleN = $dobleN + 1; $dobleTotal = $dobleTotal + [double]$tk.total }
+            [void]$soloFilas.Add([pscustomobject]@{ acct = $tk.acct; hora = $tk.fecha.ToString("yyyy-MM-dd HH:mm"); total = $tk.total; detalle = (Resumen-MapaProductos $tk.mapa $nombres); lineas = @($lineasDet); posibleDobleDe = $dobleDe })
         }
     }
     $faltanTotal = 0.0
     $faltanFilas = New-Object System.Collections.ArrayList
     foreach ($o in $faltan) {
         $faltanTotal = $faltanTotal + [double]$o.monto
-        [void]$faltanFilas.Add([pscustomobject]@{ id = $o.id; vendedor = $o.vendedor; hora = $o.h.ToString("yyyy-MM-dd HH:mm"); total = [math]::Round([double]$o.monto, 2); detalle = (Resumen-MapaProductos $o.mapa $nombres) })
+        $lineasP = New-Object System.Collections.ArrayList
+        foreach ($itF in @($o.items)) {
+            $sk = ([string]$itF.sku).Trim()
+            $cF = 0.0; try { $cF = [double]$itF.cantidad } catch { $cF = 0.0 }
+            $pF = 0.0; try { $pF = [double]$itF.precio } catch { $pF = 0.0 }
+            if ($sk) {
+                if (-not $des.ContainsKey($sk)) { $des[$sk] = & $nuevoDes $sk ([string]$itF.nombre) }
+                $des[$sk].falta = [double]$des[$sk].falta + $cF
+            }
+            [void]$lineasP.Add([pscustomobject]@{ sku = $sk; nombre = [string]$itF.nombre; cantidad = [math]::Round($cF, 4); precio = [math]::Round($pF, 2) })
+        }
+        [void]$faltanFilas.Add([pscustomobject]@{ id = $o.id; vendedor = $o.vendedor; hora = $o.h.ToString("yyyy-MM-dd HH:mm"); total = [math]::Round([double]$o.monto, 2); detalle = (Resumen-MapaProductos $o.mapa $nombres); lineas = @($lineasP) })
     }
     $appTotal = 0.0
-    foreach ($o in $pedidos) { $appTotal = $appTotal + [double]$o.monto }
+    foreach ($o in $pedidos) {
+        $appTotal = $appTotal + [double]$o.monto
+        foreach ($itA in @($o.items)) {
+            $sk = ([string]$itA.sku).Trim()
+            if (-not $sk) { continue }
+            $cA = 0.0; try { $cA = [double]$itA.cantidad } catch { $cA = 0.0 }
+            $pA = 0.0; try { $pA = [double]$itA.precio } catch { $pA = 0.0 }
+            if (-not $des.ContainsKey($sk)) { $nmA = [string]$itA.nombre; $des[$sk] = & $nuevoDes $sk $nmA }
+            $des[$sk].app = [double]$des[$sk].app + $cA
+            $des[$sk].impApp = [double]$des[$sk].impApp + ($cA * $pA)
+        }
+    }
+    $filasDes = New-Object System.Collections.ArrayList
+    $conDif = 0
+    foreach ($kd in @($des.Keys)) {
+        $d = $des[$kd]
+        $dif = [math]::Round([double]$d.axis - [double]$d.app, 4)
+        if ([math]::Abs($dif) -gt 0.0001) { $conDif = $conDif + 1 }
+        [void]$filasDes.Add([pscustomobject]@{ sku = [string]$d.sku; nombre = [string]$d.nombre; axis = [math]::Round([double]$d.axis, 4); app = [math]::Round([double]$d.app, 4); dif = $dif; soloAxis = [math]::Round([double]$d.solo, 4); sinAxis = [math]::Round([double]$d.falta, 4); impAxis = [math]::Round([double]$d.impAxis, 2); impApp = [math]::Round([double]$d.impApp, 2) })
+    }
+    $filasDesOrd = @($filasDes | Sort-Object @{ Expression = { [math]::Abs([double]$_.dif) }; Descending = $true }, @{ Expression = { [string]$_.nombre }; Descending = $false } | Select-Object -First 600)
 
-    $soloTop = @($soloFilas | Sort-Object @{ Expression = { [double]$_.total }; Descending = $true } | Select-Object -First 15)
-    $faltanTop = @($faltanFilas | Sort-Object hora | Select-Object -First 30)
+    $soloTop = @($soloFilas | Sort-Object hora | Select-Object -First 400)
+    $faltanTop = @($faltanFilas | Sort-Object hora | Select-Object -First 400)
     return @{
         ok = $true
         dias = $dias
@@ -1683,6 +1742,8 @@ function Calcular-CierreDia([int]$dias) {
         app = @{ pedidos = $pedidos.Count; total = [math]::Round($appTotal, 2) }
         cuadran = @{ n = $cuadran; axis = [math]::Round($cuadranAxis, 2); app = [math]::Round($cuadranApp, 2) }
         soloAxis = @{ n = $soloN; total = [math]::Round($soloTotal, 2); lista = @($soloTop) }
+        dobles = @{ n = $dobleN; total = [math]::Round($dobleTotal, 2) }
+        desglose = @{ productos = $filasDes.Count; conDiferencia = $conDif; filas = @($filasDesOrd) }
         sinVenta = @{ n = $faltan.Count; total = [math]::Round($faltanTotal, 2); lista = @($faltanTop) }
         parecidas = @{ n = $parecN; axis = [math]::Round($parecAxis, 2); app = [math]::Round($parecApp, 2); lista = @($parecLista | Select-Object -First 30) }
     }
@@ -5441,12 +5502,73 @@ function Activar-Licencia([string]$clave) {
     catch { return @{ ok = $false; error = "Este programa (.exe) es una version anterior y no permite activar desde aqui. Pide el .exe nuevo." } }
     $global:licCache = $null
     if ($err) { return @{ ok = $false; error = $err } }
+    # Guarda que funciones trae esta licencia (la firma ya la comprobo el .exe al activarla).
+    try {
+        $fl = Funciones-DeClave $c
+        if ($null -eq $fl) { $fl = 'todas' }
+        [System.IO.File]::WriteAllText($funcionesLicPath, $fl)
+        $global:funcionesLicCache = $null
+    } catch {}
     try { Registrar-Auditoria "PC" "licencia" "Se activo una licencia" $null $null $false "PC" } catch {}
     return @{ ok = $true }
 }
+# ---- Funciones incluidas en la licencia: el generador las firma dentro del nombre como  §F=axis,pos§ ; sin esa marca = todas ----
+$global:funcionesLicNombres = @('axis', 'etiquetas', 'compras', 'pos', 'catalogo', 'metricas', 'mensajes', 'fotos')
+$funcionesLicPath = Join-Path $configDir "licencia_funciones.txt"
+$global:funcionesLicCache = $null
+$global:funcionesLicHora = [datetime]::MinValue
+function Funciones-DeClave([string]$clave) {
+    # Devuelve $null si la clave no limita funciones; si las limita, el texto con las activas (ej. "axis,pos" o "ninguna").
+    try {
+        $parte = ([string]$clave).Trim().Split('.')[0]
+        $parte = $parte.Replace('-', '+').Replace('_', '/')
+        while (($parte.Length % 4) -ne 0) { $parte = $parte + '=' }
+        $txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parte))
+        $sec = [string][char]0xA7
+        $m = [regex]::Match($txt, ($sec + 'F=([^' + $sec + ']*)' + $sec))
+        if ($m.Success) { return [string]$m.Groups[1].Value }
+    } catch {}
+    return $null
+}
+function Funciones-Licencia {
+    $ahora = Get-Date
+    if ($global:funcionesLicCache -and (($ahora - $global:funcionesLicHora).TotalSeconds -lt 5)) { return $global:funcionesLicCache }
+    $h = @{}
+    foreach ($k in $global:funcionesLicNombres) { $h[$k] = $true }
+    try {
+        $modo = [string](Estado-Licencia).modo
+        if ($modo -eq 'licencia' -and (Test-Path $funcionesLicPath)) {
+            $txt = ([System.IO.File]::ReadAllText($funcionesLicPath)).Trim()
+            if ($txt -and $txt -ne 'todas') {
+                $on = @($txt.Split(',') | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+                foreach ($k in $global:funcionesLicNombres) { $h[$k] = ($on -contains $k) }
+            }
+        }
+    } catch {}
+    $global:funcionesLicCache = $h
+    $global:funcionesLicHora = $ahora
+    return $h
+}
+function Funcion-Activa([string]$k) {
+    $f = Funciones-Licencia
+    if ($f.ContainsKey($k)) { return [bool]$f[$k] }
+    return $true
+}
+function Funcion-DeRuta([string]$path) {
+    # Que funcion de la licencia necesita cada pantalla o ruta. Lo que no esta aqui (pedidos, stock, vendedores) siempre funciona.
+    if ($path -match '^/(etiquetas|api/etiquetas/)') { return 'etiquetas' }
+    if ($path -match '^/(metricas|api/metricas|api/reportes/|api/cierre)') { return 'metricas' }
+    if ($path -match '^/(auditoria|api/auditoria|api/caja-axis|api/cuadre|api/minmax-axis|api/minimos/axis|api/costos/axis)') { return 'axis' }
+    if ($path -match '^/api/(compras/|reabastecer|reposicion|proveedores|costos$|costo/|minimos$|reportes/estatico)') { return 'compras' }
+    if ($path -match '^/api/pos/') { return 'pos' }
+    if ($path -match '^/(tienda|api/tienda/)') { return 'catalogo' }
+    if ($path -match '^/api/mensajes') { return 'mensajes' }
+    if ($path -match '^/api/fotos/') { return 'fotos' }
+    return ''
+}
 function Json-Licencia {
     $e = Estado-Licencia
-    return @{ ok = $true; abierta = [bool]$e.abierta; modo = [string]$e.modo; dias = [int]$e.dias; vence = [string]$e.vence; idEquipo = [string]$e.idEquipo; motivo = [string]$e.motivo; diasPrueba = [int]$e.diasPrueba; version = [string]$global:appVersion; negocio = [string]$global:reciboCfg.nombre }
+    return @{ ok = $true; funciones = (Funciones-Licencia); abierta = [bool]$e.abierta; modo = [string]$e.modo; dias = [int]$e.dias; vence = [string]$e.vence; idEquipo = [string]$e.idEquipo; motivo = [string]$e.motivo; diasPrueba = [int]$e.diasPrueba; version = [string]$global:appVersion; negocio = [string]$global:reciboCfg.nombre }
 }
 
 # ---- Roles (conjuntos de permisos ya hechos) ----
@@ -7109,7 +7231,11 @@ $global:nextIdDevPend = 1
 function Limpiar-DevolucionesPendientes {
     $limite = (Get-Date).AddMinutes(-10)
     foreach ($k in @($global:devolucionesPendientes.Keys)) {
-        if ($global:devolucionesPendientes[$k].hora -lt $limite) { $global:devolucionesPendientes.Remove($k) }
+        $sDv = $global:devolucionesPendientes[$k]
+        $limDv = $limite
+        # Las devoluciones pedidas desde el buscador del vendedor esperan hasta que la caja las atienda (12 horas).
+        if ($sDv.libre) { $limDv = (Get-Date).AddHours(-12) }
+        if ($sDv.hora -lt $limDv) { $global:devolucionesPendientes.Remove($k) }
     }
 }
 
@@ -7127,7 +7253,41 @@ function Crear-SolicitudDevolucion($d, [string]$vendedor, $pedido) {
     $res = $vendedor + " pide una devolucion de la venta #" + [string]$d.pedidoId + ":`n" + (@($lineas) -join "`n")
     if ($mot) { $res += "`nMotivo: " + $mot }
     $res += $(if ($reint) { "`nRegresa al inventario." } else { "`nNO regresa al inventario (danado)." })
-    $sol = [pscustomobject]@{ id = $global:nextIdDevPend; vendedor = $vendedor; datos = $d; hora = (Get-Date); estado = "esperando"; resultado = $null; resumen = $res }
+    $sol = [pscustomobject]@{ id = $global:nextIdDevPend; vendedor = $vendedor; libre = $false; datos = $d; hora = (Get-Date); estado = "esperando"; resultado = $null; resumen = $res }
+    $global:nextIdDevPend++
+    $global:devolucionesPendientes[[string]$sol.id] = $sol
+    return $sol
+}
+
+# Devolucion pedida por un vendedor desde su pantalla normal (escribe "devolucion" en el buscador con los productos en el pedido y envia).
+# No se valida contra una venta: la caja la hace en AxisPOS y aprueba o rechaza en su Panel; el vendedor recibe el aviso.
+function Crear-SolicitudDevolucionLibre($d, [string]$vendedor) {
+    Limpiar-DevolucionesPendientes
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $lineas = New-Object System.Collections.ArrayList
+    $cortos = New-Object System.Collections.ArrayList
+    $itemsOk = New-Object System.Collections.ArrayList
+    $total = 0.0
+    foreach ($it in @($d.items)) {
+        $cant = 0.0; try { $cant = [double]$it.cantidad } catch { $cant = 0.0 }
+        if ($cant -le 0) { continue }
+        $pre = 0.0; try { $pre = [double]$it.precio } catch { $pre = 0.0 }
+        $nom = ([string]$it.nombre).Trim()
+        $total += $cant * $pre
+        $detPre = ""
+        if ($pre -gt 0) { $detPre = ' (' + '$' + $pre.ToString("0.##", $inv) + ' c/u)' }
+        [void]$lineas.Add("- " + (Formato-Cantidad $cant) + " x " + $nom + $detPre)
+        [void]$cortos.Add((Formato-Cantidad $cant) + " x " + $nom)
+        [void]$itemsOk.Add([pscustomobject]@{ sku = ([string]$it.sku).Trim(); nombre = $nom; cantidad = $cant; precio = $pre })
+    }
+    if ($itemsOk.Count -eq 0) { throw "Agrega al menos un producto a devolver." }
+    $mot = ([string]$d.motivo).Trim()
+    if ($mot.Length -gt 200) { $mot = $mot.Substring(0, 200) }
+    $res = $vendedor + " pide una DEVOLUCION:`n" + (@($lineas) -join "`n") + "`nTotal a devolver: " + '$' + $total.ToString("0.00", $inv)
+    if ($mot) { $res += "`nMotivo: " + $mot }
+    $res += "`n`nHazla en AxisPOS y despues:`nAceptar = APROBADA`nCancelar = RECHAZADA"
+    $datos = [pscustomobject]@{ items = @($itemsOk); motivo = $mot; total = [math]::Round($total, 2); corto = (@($cortos) -join ", ") }
+    $sol = [pscustomobject]@{ id = $global:nextIdDevPend; vendedor = $vendedor; libre = $true; datos = $datos; hora = (Get-Date); estado = "esperando"; resultado = $null; resumen = $res }
     $global:nextIdDevPend++
     $global:devolucionesPendientes[[string]$sol.id] = $sol
     return $sol
@@ -7772,28 +7932,30 @@ TT.iniciar('pc');
         .sm-cuerpo label{display:flex}
       </style>
 
-      <div class="sm-sec abierto" data-sm="catalogo">
-        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Catálogo y base de datos <span class="sm-flecha">&#9654;</span></button>
+      <div class="sm-sec abierto" data-sm="consultas">
+        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Consultas y reportes (uso diario) <span class="sm-flecha">&#9654;</span></button>
         <div class="sm-cuerpo">
-          <button class="btn-toggle" id="btnOrigenDatos" onclick="alternarOrigenDatos()" title="De donde salen los productos, precios y existencias">Datos de productos y stock: ...</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirConfigAxis();" title="Servidor, puerto, usuario y clave de MariaDB / AxisPOS">Configurar base de datos (AxisPOS)...</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirConfig();">Cargar / cambiar el Excel del catalogo</button>
-          <button class="btn-toggle" id="btnFotosCatalogo" onclick="importarFotosCatalogo()" title="Lee el ultimo backup-catalogo-*.zip">Fotos del catalogo: ...</button>
-          <button class="btn-toggle" onclick="document.getElementById('zipFotosPC').click()" title="Elige el .zip de Copia de seguridad del catalogo">Subir .zip de fotos...</button>
-          <input type="file" id="zipFotosPC" accept=".zip" style="display:none">
+          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirConsulta();">Consultar precio y stock (Alt+C)</button>
+          <button data-func="compras" class="btn-toggle" onclick="cerrarMenuPC(); abrirRepos();">Que bajar del almacen (Alt+B)</button>
+          <button data-func="compras" class="btn-toggle" onclick="abrirCompras()">Lista de compras (reabastecer) (F6)</button>
+          <button data-func="etiquetas" class="btn-toggle" onclick="window.open('/etiquetas', '_blank')">Etiquetas y codigos de barra (F4)</button>
+          <button class="btn-toggle" onclick="abrirDevolucion()">Ticket de devolucion / garantia (F7)</button>
+          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirSeries();">Series y garantia de lo vendido</button>
+          <button data-func="metricas" class="btn-toggle" onclick="window.open('/metricas', '_blank')">Ver metricas (F8)</button>
         </div>
       </div>
 
-      <div class="sm-sec" data-sm="consultas">
-        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Consultas rápidas <span class="sm-flecha">&#9654;</span></button>
+      <div class="sm-sec" data-sm="pedidos">
+        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Pedidos y ventas móviles <span class="sm-flecha">&#9654;</span></button>
         <div class="sm-cuerpo">
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirConsulta();">Consultar precio y stock (Alt+C)</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirRepos();">Que bajar del almacen (Alt+B)</button>
-          <button class="btn-toggle" onclick="abrirCompras()">Lista de compras (reabastecer) (F6)</button>
-          <button class="btn-toggle" onclick="window.open('/etiquetas', '_blank')">Etiquetas y codigos de barra (F4)</button>
-          <button class="btn-toggle" onclick="abrirDevolucion()">Ticket de devolucion / garantia (F7)</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirSeries();">Series y garantia de lo vendido</button>
-          <button class="btn-toggle" onclick="window.open('/metricas', '_blank')">Ver metricas (F8)</button>
+          <button class="btn-toggle" id="btnUnirPedidos" onclick="alternarUnirPedidos()" title="Varios pedidos del mismo vendedor se cierran juntos si suman la misma venta en AxisPOS">Unir pedidos del mismo vendedor: ...</button>
+          <div style="display:flex; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
+            <label style="font-size:12px; color:var(--tt-94a3b8,#94a3b8); display:flex; align-items:center; gap:4px;">Max pedidos <input type="number" id="unirPedidosMax" min="2" max="8" style="width:52px; padding:4px; border-radius:6px; border:1px solid var(--tt-334155,#334155); background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0);" onchange="guardarUnirPedidosParams()"></label>
+            <label style="font-size:12px; color:var(--tt-94a3b8,#94a3b8); display:flex; align-items:center; gap:4px;">Minutos <input type="number" id="unirPedidosMinutos" min="1" max="30" style="width:52px; padding:4px; border-radius:6px; border:1px solid var(--tt-334155,#334155); background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0);" onchange="guardarUnirPedidosParams()"></label>
+          </div>
+          <button class="btn-toggle" id="btnPermitirDescuentos" onclick="alternarPermitirDescuentos()">Permitir descuentos en movil: ...</button>
+          <button class="btn-toggle" id="btnPermitirBorradores" onclick="alternarPermitirBorradores()">Permitir borradores en movil: ...</button>
+          <button data-func="catalogo" class="btn-toggle" id="btnAutoservicioDestino" onclick="alternarAutoservicioDestino()">Autoservicio destino: ...</button>
         </div>
       </div>
 
@@ -7802,6 +7964,30 @@ TT.iniciar('pc');
         <div class="sm-cuerpo">
           <button class="btn-nuevo-pedido" style="background:var(--tt-0369a1,#0369a1);" onclick="cerrarMenuPC(); abrirPines();">PIN de vendedores</button>
           <button class="btn-toggle" onclick="abrirPermisos()">Permisos de vendedores</button>
+        </div>
+      </div>
+
+      <div class="sm-sec" data-sm="stock">
+        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Stock y compras <span class="sm-flecha">&#9654;</span></button>
+        <div class="sm-cuerpo">
+          <label style="font-size:14px; align-items:center; gap:8px; margin-bottom:8px; color:var(--tt-e2e8f0,#e2e8f0);">Alerta stock bajo: <input type="number" id="umbralStockBajo" min="0" step="1" placeholder="3" style="width:70px; padding:6px 8px; border-radius:6px; border:1px solid var(--tt-334155,#334155); background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0);" onchange="guardarUmbralStockBajo()"></label>
+          <button class="btn-toggle" id="btnOcultarSinStock" onclick="alternarOcultarSinStock()">Ocultar sin stock a vendedores: ...</button>
+          <button data-func="axis" class="btn-toggle" onclick="cerrarMenuPC(); abrirMinAxis();">Stock minimo de AxisPOS</button>
+          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirEstatico();">Stock estatico (baja rotacion)</button>
+          <button data-func="compras" class="btn-toggle" onclick="cerrarMenuPC(); abrirCostos();">Costos de reposicion</button>
+          <button data-func="compras" class="btn-toggle" onclick="cerrarMenuPC(); abrirComprasProv();">Compras a proveedores</button>
+        </div>
+      </div>
+
+      <div class="sm-sec" data-sm="catalogo">
+        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Productos, catálogo y fotos <span class="sm-flecha">&#9654;</span></button>
+        <div class="sm-cuerpo">
+          <button class="btn-toggle" id="btnOrigenDatos" onclick="alternarOrigenDatos()" title="De donde salen los productos, precios y existencias">Datos de productos y stock: ...</button>
+          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirConfigAxis();" title="Servidor, puerto, usuario y clave de MariaDB / AxisPOS">Configurar base de datos (AxisPOS)...</button>
+          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirConfig();">Cargar / cambiar el Excel del catalogo</button>
+          <button data-func="fotos" class="btn-toggle" id="btnFotosCatalogo" onclick="importarFotosCatalogo()" title="Lee el ultimo backup-catalogo-*.zip">Fotos del catalogo: ...</button>
+          <button data-func="fotos" class="btn-toggle" onclick="document.getElementById('zipFotosPC').click()" title="Elige el .zip de Copia de seguridad del catalogo">Subir .zip de fotos...</button>
+          <input type="file" id="zipFotosPC" accept=".zip" style="display:none">
         </div>
       </div>
 
@@ -7814,29 +8000,9 @@ TT.iniciar('pc');
         </div>
       </div>
 
-      <div class="sm-sec" data-sm="stock">
-        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Stock y compras <span class="sm-flecha">&#9654;</span></button>
+      <div class="sm-sec" data-sm="red">
+        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Red, QR y copias de seguridad <span class="sm-flecha">&#9654;</span></button>
         <div class="sm-cuerpo">
-          <label style="font-size:14px; align-items:center; gap:8px; margin-bottom:8px; color:var(--tt-e2e8f0,#e2e8f0);">Alerta stock bajo: <input type="number" id="umbralStockBajo" min="0" step="1" placeholder="3" style="width:70px; padding:6px 8px; border-radius:6px; border:1px solid var(--tt-334155,#334155); background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0);" onchange="guardarUmbralStockBajo()"></label>
-          <button class="btn-toggle" id="btnOcultarSinStock" onclick="alternarOcultarSinStock()">Ocultar sin stock a vendedores: ...</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirMinAxis();">Stock minimo de AxisPOS</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirEstatico();">Stock estatico (baja rotacion)</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirCostos();">Costos de reposicion</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirComprasProv();">Compras a proveedores</button>
-        </div>
-      </div>
-
-      <div class="sm-sec" data-sm="pedidos">
-        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Pedidos y red <span class="sm-flecha">&#9654;</span></button>
-        <div class="sm-cuerpo">
-          <button class="btn-toggle" id="btnUnirPedidos" onclick="alternarUnirPedidos()" title="Varios pedidos del mismo vendedor se cierran juntos si suman la misma venta en AxisPOS">Unir pedidos del mismo vendedor: ...</button>
-          <div style="display:flex; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
-            <label style="font-size:12px; color:var(--tt-94a3b8,#94a3b8); display:flex; align-items:center; gap:4px;">Max pedidos <input type="number" id="unirPedidosMax" min="2" max="8" style="width:52px; padding:4px; border-radius:6px; border:1px solid var(--tt-334155,#334155); background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0);" onchange="guardarUnirPedidosParams()"></label>
-            <label style="font-size:12px; color:var(--tt-94a3b8,#94a3b8); display:flex; align-items:center; gap:4px;">Minutos <input type="number" id="unirPedidosMinutos" min="1" max="30" style="width:52px; padding:4px; border-radius:6px; border:1px solid var(--tt-334155,#334155); background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0);" onchange="guardarUnirPedidosParams()"></label>
-          </div>
-          <button class="btn-toggle" id="btnPermitirDescuentos" onclick="alternarPermitirDescuentos()">Permitir descuentos en movil: ...</button>
-          <button class="btn-toggle" id="btnPermitirBorradores" onclick="alternarPermitirBorradores()">Permitir borradores en movil: ...</button>
-          <button class="btn-toggle" id="btnAutoservicioDestino" onclick="alternarAutoservicioDestino()">Autoservicio destino: ...</button>
           <button class="btn-toggle" onclick="abrirRed()">Red / IP fija de la PC</button>
           <div style="background:var(--tt-1e293b,#1e293b); border-radius:8px; padding:10px; margin-bottom:8px;">
             <div style="font-size:12px; color:var(--tt-94a3b8,#94a3b8); margin-bottom:6px;">WiFi para tarjeta / QR de clientes</div>
@@ -7846,16 +8012,16 @@ TT.iniciar('pc');
             <button class="btn-toggle" style="width:100%; margin-top:6px;" onclick="imprimirTarjetaTermica()">Imprimir WiFi + Catalogo en la termica</button>
           </div>
           <button class="btn-toggle" style="background:var(--tt-0369a1,#0369a1);color:#fff;" onclick="cerrarMenuPC(); mostrarQRVendedor();" title="Los vendedores escanean este codigo para entrar sin escribir la IP">Ver QR para vendedores (Alt+Q)</button>
-          <button class="btn-toggle" onclick="cerrarMenuPC(); mostrarQRCliente();" title="Enlace del catalogo para clientes (autoservicio)">Ver QR para clientes</button>
+          <button data-func="catalogo" class="btn-toggle" onclick="cerrarMenuPC(); mostrarQRCliente();" title="Enlace del catalogo para clientes (autoservicio)">Ver QR para clientes</button>
           <button class="btn-toggle" onclick="cerrarMenuPC(); abrirSinonimos();">Sinonimos de busqueda</button>
           <button class="btn-toggle" onclick="cerrarMenuPC(); abrirRespaldo();">Copias de seguridad</button>
         </div>
       </div>
 
       <div class="sm-sec" data-sm="sistema">
-        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Auditoría y sistema <span class="sm-flecha">&#9654;</span></button>
+        <button type="button" class="sm-cab" onclick="toggleSubmenu(this)">Auditoría, licencia y cierre del día <span class="sm-flecha">&#9654;</span></button>
         <div class="sm-cuerpo">
-          <button class="btn-toggle" onclick="window.open('/auditoria', '_blank')">Auditoria AxisPOS (precios, tasas, alertas)</button>
+          <button data-func="axis" class="btn-toggle" onclick="window.open('/auditoria', '_blank')">Auditoria AxisPOS (precios, tasas, alertas)</button>
           <button class="btn-toggle" onclick="cerrarMenuPC(); abrirAuditoria();">Registro local (quien hizo que)</button>
           <button class="btn-toggle" onclick="cerrarMenuPC(); if (window.TTAyuda) TTAyuda.abrir();">Ayuda (F1)</button>
           <button class="btn-toggle" onclick="cerrarMenuPC(); window.open('/licencia', '_blank');">Licencia: renovar</button>
@@ -12286,7 +12452,9 @@ TT.iniciar('pc');
           if (devPendAtendidas[dv.id]) continue;
           devPendAtendidas[dv.id] = true;
           beep();
-          const aprobar = confirm('DEVOLUCION pedida desde el movil\n\n' + dv.texto + '\n\nAceptar = APROBAR y registrar\nCancelar = RECHAZAR');
+          const aprobar = confirm(dv.libre
+            ? ('DEVOLUCION pedida por ' + (dv.vendedor || 'un vendedor') + '\n\n' + dv.texto)
+            : ('DEVOLUCION pedida desde el movil\n\n' + dv.texto + '\n\nAceptar = APROBAR y registrar\nCancelar = RECHAZAR'));
           try { await fetch('/api/pos/devolucion/decidir', { method: 'POST', body: JSON.stringify({ id: dv.id, aprobar: aprobar }) }); } catch (e2) {}
         }
         const lista = (d && d.mensajes) || [];
@@ -12299,6 +12467,48 @@ TT.iniciar('pc');
       } catch (e) {}
     }
     setInterval(revisarMensajesPC, 5000);
+
+    // Licencia por funciones: oculta del menu lo que la licencia no incluye (el servidor tambien lo bloquea).
+    function aplicarFuncionesLic() {
+      fetch('/api/licencia', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+        const f = (j && j.funciones) || {};
+        window.TT_FUNC = f;
+        document.querySelectorAll('[data-func]').forEach(function (el) {
+          el.style.display = (f[el.getAttribute('data-func')] === false) ? 'none' : '';
+        });
+        document.querySelectorAll('.sm-sec').forEach(function (s) {
+          const hijos = s.querySelectorAll('.sm-cuerpo > *');
+          let vis = 0; hijos.forEach(function (h) { if (h.style.display !== 'none') vis++; });
+          s.style.display = vis ? '' : 'none';
+        });
+      }).catch(function () {});
+    }
+    aplicarFuncionesLic();
+    setInterval(aplicarFuncionesLic, 60000);
+
+    // Ventana delante de otra: mientras haya una abierta, la pagina de atras NO se desplaza (el dedo/rueda mueve la ventana de adelante).
+    (function () {
+      try {
+        const st = document.createElement('style');
+        st.textContent = '[id$="Overlay"] > div, #panelCampana, #listaCampana, #diagCaja { overscroll-behavior: contain; }';
+        document.head.appendChild(st);
+      } catch (e) {}
+      let bloqueado = false;
+      function hayVentanaAbierta() {
+        const l = document.querySelectorAll('[id$="Overlay"], #panelCampana');
+        for (let i = 0; i < l.length; i++) { if (window.getComputedStyle(l[i]).display !== 'none') return true; }
+        return false;
+      }
+      setInterval(function () {
+        try {
+          const b = hayVentanaAbierta();
+          if (b === bloqueado) return;
+          bloqueado = b;
+          document.documentElement.style.overflow = b ? 'hidden' : '';
+          document.body.style.overflow = b ? 'hidden' : '';
+        } catch (e) {}
+      }, 250);
+    })();
     revisarMensajesPC();
 
     // ---- Pedidos que la PC ya envio a vendedores: ver su estado, editarlos o retirarlos ----
@@ -13207,7 +13417,8 @@ $htmlVendedor = @'
   #btnTema { position:relative; background:var(--tt-334155,#334155); color:var(--tt-ffffff,#fff); border:none; border-radius:10px; padding:8px 9px; font-size:15px; cursor:pointer; }
   .badge-campana { position:absolute; top:-4px; right:-4px; background:var(--tt-ef4444,#ef4444); color:var(--tt-ffffff,#fff); border-radius:10px; min-width:18px; height:18px; font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; padding:0 4px; }
   #panelCampana { position:fixed; top:66px; right:10px; left:10px; max-width:380px; margin-left:auto; background:var(--panel-campana-bg); color:var(--texto); border-radius:10px; box-shadow:0 8px 24px var(--sombra-fuerte); z-index:70; max-height:70vh; overflow:hidden; display:flex; flex-direction:column; }
-  #listaCampana { overflow:auto; }
+  #listaCampana { overflow-y:auto; min-height:0; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
+  #panelCampana, #diagCaja, #menuOverlay > div { overscroll-behavior:contain; }
   .campana-item { padding:10px 14px; border-bottom:1px solid var(--borde-suave); font-size:13px; }
   .campana-item .campana-hora { font-size:11px; color:var(--gris-suave); margin-bottom:2px; }
   .campana-vacio { padding:16px; color:var(--gris-suave); font-size:13px; text-align:center; }
@@ -15643,6 +15854,14 @@ TT.iniciar('vendedor');
     }
 
     function buscar() {
+      try { actualizarBotonEnviar(); } catch (eBtn) {}
+      if (!autoservicioActivo && textoDevolucionBuscador()) {
+        document.getElementById('recientes').innerHTML = '';
+        ponerHtmlSiCambio(document.getElementById('resultados'), '<div class="cmd-hint">' + (carrito.length
+          ? '\u21a9 DEVOLUCION: toca "Enviar" y la solicitud llega a la caja para que la haga y la apruebe (' + carrito.length + ' producto(s) en el pedido).'
+          : '\u21a9 DEVOLUCION: primero agrega al pedido los productos a devolver y despues escribe "devolucion" y toca Enviar.') + '</div>');
+        return;
+      }
       const cmdP = cmdParsear(document.getElementById('buscador').value);
       if (cmdP) {
         document.getElementById('recientes').innerHTML = '';
@@ -16484,11 +16703,57 @@ TT.iniciar('vendedor');
       pintarBorradores();
     }
 
+    // Si en el buscador esta escrita la palabra "devolucion" (opcionalmente con un motivo), Enviar pide una devolucion a la caja.
+    function textoDevolucionBuscador() {
+      const m = /^\s*devoluci[o\u00f3]n\b[\s:,.-]*(.*)$/i.exec(String(document.getElementById('buscador').value || ''));
+      return m ? { motivo: (m[1] || '').trim() } : null;
+    }
+    async function enviarSolicitudDevolucion(d) {
+      if (enviandoPedido) return;
+      enviandoPedido = true;
+      const btn = document.getElementById('btnEnviarPedido');
+      const textoBtn = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Enviando...';
+      try {
+        const nota = (document.getElementById('notaPedido').value || '').trim();
+        const motivo = [d.motivo, nota].filter(Boolean).join(' - ');
+        const items = carrito.map(function (i) { return { sku: i.sku, nombre: i.nombre, cantidad: i.cantidad, precio: i.precio }; });
+        const res = await fetch('/api/devolucion/solicitar', { method: 'POST', body: JSON.stringify({ vendedor: (nombreInput.value || '').trim(), pin: miPin(), motivo: motivo, items: items }) });
+        const data = await res.json().catch(function () { return null; });
+        if (!res.ok || !data || !data.ok) {
+          alert((data && data.error) || 'No se pudo enviar la devolucion a la caja.');
+          if (data && data.requierePin) abrirLogin((nombreInput.value || '').trim());
+          return;
+        }
+        carrito = [];
+        origenesAsignadosCarrito = [];
+        try { document.getElementById('notaPedido').value = ''; document.getElementById('clienteNombrePedido').value = ''; } catch (e) {}
+        try { quitarBorradorAbierto(); } catch (e) {}
+        volverAEfectivo();
+        renderCarrito();
+        document.getElementById('buscador').value = '';
+        document.getElementById('resultados').innerHTML = '';
+        document.getElementById('montoRecibido').value = '';
+        aplicarEstadoPagoPorDefecto();
+        mostrarMensaje('Devolucion enviada a la caja. Cuando la aprueben o la rechacen te llega un aviso en las notificaciones.', true);
+      } catch (e) {
+        alert('Sin conexion con la PC: la devolucion NO se envio. Vuelve a intentarlo cuando haya conexion.');
+      } finally {
+        enviandoPedido = false;
+        btn.disabled = false;
+        btn.textContent = textoBtn;
+        try { actualizarBotonEnviar(); } catch (e) {}
+      }
+    }
+
     async function enviarPedido() {
       // Si el vendedor esta escribiendo una cantidad, se confirma antes de enviar.
       const activo = document.activeElement;
       if (activo && activo.classList && activo.classList.contains('qty-input')) activo.blur();
+      const devSol = autoservicioActivo ? null : textoDevolucionBuscador();
       if (carrito.length === 0) {
+        if (devSol) { alert('Agrega al pedido los productos a devolver, escribe "devolucion" en el buscador y toca Enviar.'); return; }
         const notaSola = document.getElementById('notaPedido');
         if (!autoservicioActivo && notaSola && notaSola.value.trim() && puede('mensajes')) { return enviarMensajeSolo(); }
         alert('Agrega al menos un producto.'); return;
@@ -16497,6 +16762,8 @@ TT.iniciar('vendedor');
         if (autoservicioActivo) { enviarTrasNombreCliente = true; }
         abrirLogin(); return;
       }
+      // "devolucion" en el buscador + productos en el pedido: no es una venta, se pide la devolucion a la caja.
+      if (devSol) return enviarSolicitudDevolucion(devSol);
       const estadoChk = document.querySelector('input[name=estadoPago]:checked').value;
       if (estadoChk === 'cobrado') {
         const metodoChk = document.getElementById('metodoPago').value;
@@ -17069,18 +17336,33 @@ TT.iniciar('vendedor');
         const esUSD = metodoPago === 'USD';
         if (esUSD && !(tasaDolarActual > 0)) { alert('Para cobrar en USD falta la Tasa USD en el Panel de la PC.'); return; }
         const totalTxt = (typeof totalCobrar === 'number' && !isNaN(totalCobrar)) ? totalCobrar.toFixed(2) : '';
-        const entrada = esUSD
-          ? prompt('Monto recibido del cliente en USD (total $' + (totalCobrar / tasaDolarActual).toFixed(2) + ' USD):', (totalCobrar / tasaDolarActual).toFixed(2))
-          : (metodoPago === 'Transferencia'
-              ? prompt('Monto que llego por transferencia (segun el mensaje del banco). Total a cobrar $' + totalTxt + ':', '')
-              : prompt('Monto recibido del cliente' + (totalTxt ? ' (total $' + totalTxt + ')' : '') + ':', totalTxt));
-        if (entrada === null) return; // cancelo
-        const entradaNum = parseFloat(String(entrada).replace(',', '.'));
-        if (isNaN(entradaNum) || entradaNum < 0) { alert('Escribe un monto valido.'); return; }
-        const montoRecibido = esUSD ? Math.round(entradaNum * tasaDolarActual * 100) / 100 : entradaNum;
-        if (montoRecibido < totalCobrar - 0.01) {
-          alert('El monto recibido ($' + montoRecibido.toFixed(2) + ') es menor que el total a cobrar ($' + totalCobrar.toFixed(2) + '). Revisa el monto.');
-          return;
+        // Se pide el monto y se muestra enseguida cuanto FALTA o cuanto SOBRA (cambio) antes de cobrar.
+        let sugerido = esUSD ? (totalCobrar / tasaDolarActual).toFixed(2) : (metodoPago === 'Transferencia' ? '' : totalTxt);
+        let montoRecibido = 0;
+        for (;;) {
+          const entrada = esUSD
+            ? prompt('Monto recibido del cliente en USD (total $' + (totalCobrar / tasaDolarActual).toFixed(2) + ' USD):', sugerido)
+            : (metodoPago === 'Transferencia'
+                ? prompt('Monto que llego por transferencia (segun el mensaje del banco). Total a cobrar $' + totalTxt + ':', sugerido)
+                : prompt('Monto recibido del cliente' + (totalTxt ? ' (total $' + totalTxt + ')' : '') + ':', sugerido));
+          if (entrada === null) return; // cancelo
+          const entradaNum = parseFloat(String(entrada).replace(',', '.'));
+          if (isNaN(entradaNum) || entradaNum < 0) { alert('Escribe un monto valido.'); sugerido = ''; continue; }
+          sugerido = String(entrada).trim();
+          const recibidoCUP = esUSD ? Math.round(entradaNum * tasaDolarActual * 100) / 100 : entradaNum;
+          const dif = Math.round((recibidoCUP - totalCobrar) * 100) / 100;
+          const usdDe = function (v) { return (esUSD && tasaDolarActual > 0) ? ' (≈ ' + (v / tasaDolarActual).toFixed(2) + ' USD)' : ''; };
+          const resumen = 'Total a cobrar: $' + totalCobrar.toFixed(2) + usdDe(totalCobrar) + '\n' +
+                          (metodoPago === 'Transferencia' ? 'Llego por transferencia: $' : 'Recibido del cliente: $') + recibidoCUP.toFixed(2) + usdDe(recibidoCUP) + '\n\n';
+          if (dif < -0.01) {
+            // Falta dinero: no se cobra; Aceptar = corregir el monto, Cancelar = salir.
+            if (!confirm(resumen + 'FALTA: $' + Math.abs(dif).toFixed(2) + usdDe(Math.abs(dif)) + '\n\nAceptar = corregir el monto\nCancelar = no cobrar')) return;
+            continue;
+          }
+          const linea = dif > 0.01
+            ? (metodoPago === 'Transferencia' ? 'SOBRA: $' + dif.toFixed(2) + ' (llego de mas)' : 'SOBRA (cambio a devolver): $' + dif.toFixed(2) + usdDe(dif))
+            : 'Monto exacto, no hay cambio.';
+          if (confirm(resumen + linea + '\n\nAceptar = cobrar el pedido\nCancelar = corregir el monto')) { montoRecibido = recibidoCUP; break; }
         }
         const res = await fetch('/api/pedidos/' + id + '/cobrar', { method: 'POST', body: JSON.stringify({ metodoPago, montoRecibido, pin: miPin() }) });
         const data = await res.json().catch(() => null);
@@ -17193,6 +17475,30 @@ TT.iniciar('vendedor');
     }
     revisarPermisos();
     setInterval(revisarPermisos, 8000);
+
+    // Ventana delante de otra: mientras haya una abierta, la pagina de atras NO se desplaza (el dedo/rueda mueve la ventana de adelante).
+    (function () {
+      try {
+        const st = document.createElement('style');
+        st.textContent = '[id$="Overlay"] > div, #panelCampana, #listaCampana, #diagCaja { overscroll-behavior: contain; }';
+        document.head.appendChild(st);
+      } catch (e) {}
+      let bloqueado = false;
+      function hayVentanaAbierta() {
+        const l = document.querySelectorAll('[id$="Overlay"], #panelCampana');
+        for (let i = 0; i < l.length; i++) { if (window.getComputedStyle(l[i]).display !== 'none') return true; }
+        return false;
+      }
+      setInterval(function () {
+        try {
+          const b = hayVentanaAbierta();
+          if (b === bloqueado) return;
+          bloqueado = b;
+          document.documentElement.style.overflow = b ? 'hidden' : '';
+          document.body.style.overflow = b ? 'hidden' : '';
+        } catch (e) {}
+      }, 250);
+    })();
     nombreInput.addEventListener('change', revisarPermisos);
 
     // ---- Presencia (para que la PC sepa que este vendedor esta conectado) ----
@@ -17268,8 +17574,8 @@ TT.iniciar('vendedor');
     function toggleCampana() {
       const p = document.getElementById('panelCampana');
       if (!p) return;
-      const abrir = p.style.display !== 'block';
-      p.style.display = abrir ? 'block' : 'none';
+      const abrir = (p.style.display !== 'flex' && p.style.display !== 'block');
+      p.style.display = abrir ? 'flex' : 'none';   // flex (no block): asi la lista queda con alto limitado y se desplaza dentro del panel
       if (abrir) { notiCampanaNoLeidas = 0; actualizarBadgeCampana(); }
     }
     renderCampana();
@@ -17999,7 +18305,8 @@ TT.iniciar('vendedor');
       const nota = document.getElementById('notaPedido');
       if (!btn || btn.disabled) return;
       const soloMensaje = carrito.length === 0 && !!nota && nota.value.trim() !== '' && !autoservicioActivo && puede('mensajes');
-      btn.textContent = soloMensaje ? ('Enviar mensaje a ' + textoDestinoMensajes()) : 'Enviar pedido';
+      const esDev = carrito.length > 0 && !autoservicioActivo && !!textoDevolucionBuscador();
+      btn.textContent = esDev ? 'Enviar devolucion a la caja' : (soloMensaje ? ('Enviar mensaje a ' + textoDestinoMensajes()) : 'Enviar pedido');
     }
 
     async function enviarMensajeSolo() {
@@ -21236,19 +21543,29 @@ $htmlMetricas = @'
           fila('Pasado por la aplicacion (pedidos cobrados)', c.app.pedidos, dinero(c.app.total)) +
           fila('Cuadran (la misma venta en los dos)', c.cuadran.n, dinero(c.cuadran.axis), 'en la app: ' + dinero(c.cuadran.app)) +
           fila('SOLO en AxisPOS (no paso por la aplicacion)', c.soloAxis.n, dinero(c.soloAxis.total), '', true) +
+          ((c.dobles && c.dobles.n > 0) ? fila('Posibles ventas pasadas DOS veces en AxisPOS', c.dobles.n, dinero(c.dobles.total), 'ver abajo', true) : '') +
           fila('Dicen cobrado en la app pero NO aparecen en AxisPOS', c.sinVenta.n, dinero(c.sinVenta.total), 'segun la app') +
           fila('Parecidas (mismos productos, otra cantidad)', c.parecidas.n, dinero(c.parecidas.axis), 'en la app: ' + dinero(c.parecidas.app)) +
           '</table>';
         let h = '';
+        const lineasHtml = function (ls) {
+          return (ls || []).map(function (l) {
+            return escHtml(String(l.cantidad)) + ' x ' + escHtml(l.nombre || l.sku) + ' (' + dinero(l.precio) + ')';
+          }).join('<br>');
+        };
+        if (c.dobles && c.dobles.n > 0) {
+          h += '<div style="margin-top:12px;font-size:13px;color:#fbbf24;"><b>&#9888; ' + c.dobles.n + ' venta(s) de AxisPOS parecen pasadas DOS veces (' + dinero(c.dobles.total) + '): mismos productos y cantidades en menos de 30 min. Estan marcadas abajo.</b></div>';
+        }
         if (c.soloAxis.lista.length) {
-          h += '<div style="margin-top:12px;font-size:13px;"><b>Ventas solo en AxisPOS (las mas grandes)</b></div>' + c.soloAxis.lista.map(function (v) {
-            return '<div class="fila" style="margin-top:6px;"><div style="flex:1;">venta #' + escHtml(v.acct) + ' &middot; ' + escHtml(v.hora) + ' &middot; <b>' + dinero(v.total) + '</b><br><span style="color:#94a3b8;font-size:12px;">' + escHtml(v.detalle) + '</span></div></div>';
+          h += '<div style="margin-top:12px;font-size:13px;"><b>Ventas que se pasaron por AxisPOS y NO por la aplicacion (' + c.soloAxis.n + ')</b></div>' + c.soloAxis.lista.map(function (v) {
+            const dob = v.posibleDobleDe ? '<div style="color:#fbbf24;font-weight:700;font-size:12px;">&#9888; posible doble: igual a la venta #' + escHtml(v.posibleDobleDe) + '</div>' : '';
+            return '<div class="fila" style="margin-top:6px;"><div style="flex:1;">venta #' + escHtml(v.acct) + ' &middot; ' + escHtml(v.hora) + ' &middot; <b>' + dinero(v.total) + '</b>' + dob + '<br><span style="color:#94a3b8;font-size:12px;">' + (lineasHtml(v.lineas) || escHtml(v.detalle)) + '</span></div></div>';
           }).join('');
           if (c.soloAxis.n > c.soloAxis.lista.length) h += '<div class="vacio" style="padding:6px 0;">... y ' + (c.soloAxis.n - c.soloAxis.lista.length) + ' mas</div>';
         }
         if (c.sinVenta.lista.length) {
-          h += '<div style="margin-top:12px;font-size:13px;"><b>Pedidos cobrados que no aparecen en AxisPOS</b></div>' + c.sinVenta.lista.map(function (p) {
-            return '<div class="fila" style="margin-top:6px;"><div style="flex:1;"><span class="mal">pedido #' + escHtml(p.id) + '</span> &middot; ' + escHtml(p.vendedor) + ' &middot; ' + escHtml(p.hora) + ' &middot; <b>' + dinero(p.total) + '</b><br><span style="color:#94a3b8;font-size:12px;">' + escHtml(p.detalle) + '</span></div></div>';
+          h += '<div style="margin-top:12px;font-size:13px;"><b>Pedidos cobrados que NO se pasaron por AxisPOS (' + c.sinVenta.n + ')</b></div>' + c.sinVenta.lista.map(function (p) {
+            return '<div class="fila" style="margin-top:6px;"><div style="flex:1;"><span class="mal">pedido #' + escHtml(p.id) + '</span> &middot; ' + escHtml(p.vendedor) + ' &middot; ' + escHtml(p.hora) + ' &middot; <b>' + dinero(p.total) + '</b><br><span style="color:#94a3b8;font-size:12px;">' + (lineasHtml(p.lineas) || escHtml(p.detalle)) + '</span></div></div>';
           }).join('');
           if (c.sinVenta.n > c.sinVenta.lista.length) h += '<div class="vacio" style="padding:6px 0;">... y ' + (c.sinVenta.n - c.sinVenta.lista.length) + ' mas</div>';
         }
@@ -21256,6 +21573,19 @@ $htmlMetricas = @'
           h += '<div style="margin-top:12px;font-size:13px;"><b>Pedidos con una venta parecida (revisar)</b></div>' + c.parecidas.lista.map(function (p) {
             return '<div class="fila" style="margin-top:6px;"><div style="flex:1;">pedido #' + escHtml(p.id) + ' (' + escHtml(p.vendedor) + ') ' + dinero(p.totalApp) + ' &harr; venta #' + escHtml(p.acct) + ' ' + dinero(p.totalAxis) + '<br><span style="color:#94a3b8;font-size:12px;">App: ' + escHtml(p.detalleApp) + '<br>AxisPOS: ' + escHtml(p.detalleAxis) + '</span></div></div>';
           }).join('');
+        }
+        if (c.desglose && c.desglose.filas && c.desglose.filas.length) {
+          const fn = function (n) { return String(Math.round(Number(n) * 100) / 100); };
+          h += '<details style="margin-top:14px;"' + (c.desglose.conDiferencia > 0 ? ' open' : '') + '><summary style="cursor:pointer;font-size:13px;"><b>Desglose de mercancia: AxisPOS contra la aplicacion</b> &middot; ' + c.desglose.productos + ' productos, ' +
+            (c.desglose.conDiferencia > 0 ? '<span style="color:#fbbf24;">' + c.desglose.conDiferencia + ' con diferencia</span>' : '<span class="bien">sin diferencias</span>') + '</summary>' +
+            '<table class="cuadre" style="margin-top:8px;"><tr><th>Producto</th><th>AxisPOS</th><th>App</th><th>Dif.</th><th>Detalle</th></tr>' +
+            c.desglose.filas.map(function (r) {
+              const hay = Math.abs(r.dif) > 0.0001;
+              let nota = '';
+              if (hay && r.dif > 0) nota = 'AxisPOS de mas' + (r.soloAxis > 0 ? ' (' + fn(r.soloAxis) + ' vendidos solo en AxisPOS)' : '');
+              if (hay && r.dif < 0) nota = 'Falta en AxisPOS' + (r.sinAxis > 0 ? ' (' + fn(r.sinAxis) + ' en pedidos sin venta)' : '');
+              return '<tr' + (hay ? ' style="color:#fbbf24;font-weight:600;"' : '') + '><td>' + escHtml(r.nombre) + '<br><span style="color:#64748b;font-size:11px;">' + escHtml(r.sku) + '</span></td><td>' + fn(r.axis) + '</td><td>' + fn(r.app) + '</td><td>' + (r.dif > 0 ? '+' : '') + fn(r.dif) + '</td><td style="font-size:12px;">' + nota + '</td></tr>';
+            }).join('') + '</table></details>';
         }
         listas.innerHTML = h;
         document.getElementById('cierreNota').textContent = 'Se lee directo de AxisPOS desde ' + c.desde + (c.dias < rangoActual ? ' (maximo 2 dias: el servidor solo guarda hoy y ayer)' : '') + '. Un pedido cuadra con una venta cuando tienen exactamente los mismos productos y cantidades y la venta esta entre 90 min antes y 12 h despues del pedido. Calculado ' + c.generado + '.';
@@ -23198,6 +23528,20 @@ while ($listener.IsListening) {
         } catch {}
         continue
     }
+
+    # Funciones que la licencia no incluye: se bloquean aqui (y se ocultan en el menu).
+    try {
+        $fReq = Funcion-DeRuta $path
+        if ($fReq -and -not (Funcion-Activa $fReq)) {
+            $msgF = 'Esta funcion no esta incluida en tu licencia (' + $fReq + '). Pide ampliarla a tu proveedor.'
+            if ($method -ne "GET" -or $path.StartsWith("/api/")) {
+                Enviar-Respuesta -Context $context -Body (@{ ok = $false; funcionNoIncluida = $fReq; error = $msgF } | ConvertTo-Json -Compress) -ContentType "application/json; charset=utf-8" -StatusCode 403
+            } else {
+                Enviar-Respuesta -Context $context -Body ('<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>No incluida</title></head><body style="font-family:system-ui;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><div style="max-width:420px;padding:24px;text-align:center"><div style="font-size:42px">&#128274;</div><h2>Funci&oacute;n no incluida</h2><p>' + $msgF + '</p></div></body></html>') -StatusCode 403
+            }
+            continue
+        }
+    } catch {}
 
     $swT = [System.Diagnostics.Stopwatch]::StartNew()
     if (($method -ne "GET") -or ((([datetime]::UtcNow - $global:mantHora).TotalMilliseconds) -ge 700)) {
@@ -25794,9 +26138,20 @@ while ($listener.IsListening) {
                 if ($global:devolucionesPendientes.ContainsKey([string]$idDec)) { $solX = $global:devolucionesPendientes[[string]$idDec] }
                 if ((-not $solX) -or ([string]$solX.estado -ne "esperando")) {
                     Enviar-Json $context @{ ok = $false; error = "Esa solicitud ya no esta pendiente." } 404
-                } elseif (((Get-Date) - $solX.hora).TotalSeconds -ge 180) {
+                } elseif ((-not $solX.libre) -and (((Get-Date) - $solX.hora).TotalSeconds -ge 180)) {
                     $solX.estado = "vencida"
                     Enviar-Json $context @{ ok = $false; error = "Esa solicitud ya vencio." } 410
+                } elseif ($solX.libre) {
+                    # Devolucion pedida desde el buscador del vendedor: la caja ya la hizo (o no) en AxisPOS; aqui solo se aprueba o rechaza.
+                    $detLibre = [string]$solX.datos.corto + " (total " + '$' + ([double]$solX.datos.total).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture) + ")"
+                    if ([bool]$dDec.aprobar) {
+                        $solX.estado = "aprobada"
+                        try { Agregar-AlertaVendedor ([string]$solX.vendedor) ("La caja aprobo tu devolucion: " + $detLibre + ".") $null "pedido" } catch {}
+                    } else {
+                        $solX.estado = "rechazada"
+                        try { Agregar-AlertaVendedor ([string]$solX.vendedor) ("La caja NO aprobo tu devolucion: " + $detLibre + ".") $null "pedido" } catch {}
+                    }
+                    Enviar-Json $context @{ ok = $true; estado = [string]$solX.estado } 200 4
                 } elseif ([bool]$dDec.aprobar) {
                     try {
                         $resDec = Registrar-DevolucionPos $solX.datos ([string]$solX.vendedor)
@@ -25819,6 +26174,28 @@ while ($listener.IsListening) {
                     $solX.estado = "rechazada"
                     try { Agregar-AlertaVendedor ([string]$solX.vendedor) ("La caja NO aprobo tu devolucion de la venta #" + [string]$solX.datos.pedidoId + ".") $null "pedido" } catch {}
                     Enviar-Json $context @{ ok = $true; estado = "rechazada" } 200 4
+                }
+            }
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/devolucion/solicitar") {
+            # Devolucion pedida por un vendedor desde el movil: escribe "devolucion" en el buscador con los productos en el pedido y envia.
+            # Llega a la caja (Panel de la PC), que la hace en AxisPOS y la aprueba o rechaza; el vendedor recibe el aviso.
+            $dDvl = Leer-CuerpoJson $request
+            $vDvl = if ($dDvl -and $dDvl.vendedor) { ([string]$dDvl.vendedor).Trim() } else { "" }
+            if ((-not $vDvl) -or (-not $global:pinesVendedores.ContainsKey($vDvl.ToLowerInvariant())) -or (-not (Pin-Valido $vDvl $dDvl.pin))) {
+                Enviar-Json $context @{ ok = $false; error = "PIN incorrecto."; requierePin = $true } 403
+            } elseif (-not (Tiene-Permiso $vDvl 'crearPedidos')) {
+                Enviar-Json $context @{ ok = $false; error = "Tu usuario no puede pedir devoluciones. Pidele al encargado que lo active desde la PC."; sinPermiso = $true } 403
+            } elseif (@($dDvl.items).Count -eq 0) {
+                Enviar-Json $context @{ ok = $false; error = "Agrega al menos un producto a devolver." } 400
+            } else {
+                try {
+                    $nombreDvl = [string]$global:pinesVendedores[$vDvl.ToLowerInvariant()].nombre
+                    $solDvl = Crear-SolicitudDevolucionLibre $dDvl $nombreDvl
+                    Write-Host ("[" + (Get-Date).ToString('HH:mm:ss') + "] " + $nombreDvl + " pide una devolucion (solicitud #" + $solDvl.id + ")")
+                    Enviar-Json $context @{ ok = $true; id = $solDvl.id } 200 4
+                } catch {
+                    Enviar-Json $context @{ ok = $false; error = "$($_.Exception.Message)" } 400
                 }
             }
 
@@ -25872,7 +26249,7 @@ while ($listener.IsListening) {
                     Guardar-MensajesPc
                 }
                 Limpiar-DevolucionesPendientes
-                $devPC = @($global:devolucionesPendientes.Values | Where-Object { ([string]$_.estado -eq "esperando") -and (((Get-Date) - $_.hora).TotalSeconds -lt 180) } | ForEach-Object { [pscustomobject]@{ id = $_.id; vendedor = $_.vendedor; texto = $_.resumen } })
+                $devPC = @($global:devolucionesPendientes.Values | Where-Object { ([string]$_.estado -eq "esperando") -and ([bool]$_.libre -or (((Get-Date) - $_.hora).TotalSeconds -lt 180)) } | ForEach-Object { [pscustomobject]@{ id = $_.id; vendedor = $_.vendedor; texto = $_.resumen; libre = [bool]$_.libre } })
                 Enviar-Json $context @{ ok = $true; mensajes = @($pendMsg); devoluciones = @($devPC) } 200 4
             }
 
