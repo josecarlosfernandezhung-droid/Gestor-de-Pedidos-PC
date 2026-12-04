@@ -5537,8 +5537,11 @@ function Funciones-Licencia {
     foreach ($k in $global:funcionesLicNombres) { $h[$k] = $true }
     try {
         $modo = [string](Estado-Licencia).modo
-        if ($modo -eq 'licencia' -and (Test-Path $funcionesLicPath)) {
-            $txt = ([System.IO.File]::ReadAllText($funcionesLicPath)).Trim()
+        $txt = ''
+        $deExe = $false
+        try { $txt = ([string][TotoLic.Gate]::Funciones()).Trim(); $deExe = $true } catch {}   # .exe nuevo: las lee de la licencia activa
+        if (-not $deExe -and $modo -eq 'licencia' -and (Test-Path $funcionesLicPath)) { $txt = ([System.IO.File]::ReadAllText($funcionesLicPath)).Trim() }
+        if ($modo -eq 'licencia') {
             if ($txt -and $txt -ne 'todas') {
                 $on = @($txt.Split(',') | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
                 foreach ($k in $global:funcionesLicNombres) { $h[$k] = ($on -contains $k) }
@@ -6082,6 +6085,13 @@ function Generar-TextoRecibo($p) {
         }
         foreach ($l in @(Partir-Texto ([string]$q.instruccion) $ancho)) { [void]$sb.AppendLine((Centrar $l $ancho)) }
         [void]$sb.AppendLine(([string][char]1) + "QR" + $i + ([string][char]1))
+    }
+
+    # ---- Garantia automatica (productos elegidos en "Series y garantia"; solo pedidos cobrados) ----
+    $lgar = @(Lineas-Garantia $p)
+    if ($lgar.Count -gt 0) {
+        [void]$sb.AppendLine($sep)
+        foreach ($lg in $lgar) { foreach ($l2 in @(Partir-Texto $lg $ancho)) { [void]$sb.AppendLine($l2) } }
     }
 
     # ---- Pie ----
@@ -7503,12 +7513,40 @@ function Cargar-GarantiaCfg {
                 $dG = $rawG | ConvertFrom-Json
                 $nG = 0; try { $nG = [int]$dG.dias } catch { $nG = 0 }
                 if ($nG -ge 1 -and $nG -le 3650) { $global:garantiaDias = $nG }
+                try { $global:garantiaSkus = @($dG.skus | Where-Object { $_ -and $_.sku } | ForEach-Object { [pscustomobject]@{ sku = [string]$_.sku; nombre = [string]$_.nombre } }) } catch { $global:garantiaSkus = @() }
             }
         }
     } catch {}
 }
 function Guardar-GarantiaCfg {
-    try { Escribir-ArchivoConReintento -ruta $garantiaCfgPath -contenido (@{ dias = [int]$global:garantiaDias } | ConvertTo-Json) | Out-Null } catch {}
+    try { Escribir-ArchivoConReintento -ruta $garantiaCfgPath -contenido (@{ dias = [int]$global:garantiaDias; skus = @($global:garantiaSkus) } | ConvertTo-Json -Depth 4) | Out-Null } catch {}
+}
+# Productos que llevan la garantia impresa automaticamente en el comprobante (una vez cobrado el pedido).
+$global:garantiaSkus = @()
+function Lineas-Garantia($p) {
+    $res = New-Object System.Collections.ArrayList
+    try {
+        if ([string]$p.estado -ne "cobrado") { return @() }
+        $lista = @($global:garantiaSkus)
+        if ($lista.Count -eq 0) { return @() }
+        $set = @{}
+        foreach ($g in $lista) { if ($g) { $set[([string]$g.sku).Trim()] = $true } }
+        $nombres = New-Object System.Collections.ArrayList
+        foreach ($it in @($p.items)) {
+            if (-not $it) { continue }
+            $sk = ([string]$it.sku).Trim()
+            if ($sk -and $set.ContainsKey($sk) -and ($nombres -notcontains [string]$it.nombre)) { [void]$nombres.Add([string]$it.nombre) }
+        }
+        if ($nombres.Count -eq 0) { return @() }
+        $base = [string]$p.horaCobro
+        if (-not $base) { $base = [string]$p.hora }
+        $f0 = (Get-Date).Date
+        try { $f0 = ([datetime]::ParseExact($base, "yyyy-MM-dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)).Date } catch {}
+        $vence = $f0.AddDays([int]$global:garantiaDias)
+        [void]$res.Add("GARANTIA: " + [int]$global:garantiaDias + " dias (hasta " + $vence.ToString("dd/MM/yyyy") + ")")
+        foreach ($nm in $nombres) { [void]$res.Add("- " + $nm) }
+    } catch {}
+    return @($res.ToArray())
 }
 Cargar-GarantiaCfg
 
@@ -11068,10 +11106,55 @@ TT.iniciar('pc');
       c.innerHTML = '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">' +
         '<input id="serQ" type="text" placeholder="Serie, producto, cliente, vendedor o folio" oninput="clearTimeout(serTimer); serTimer=setTimeout(serBuscar,250)" style="flex:1; min-width:200px; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:9px; font-size:14px;">' +
         '<label style="font-size:12px; color:var(--tt-94a3b8,#94a3b8);">Garantia (dias) <input id="serDias" type="number" min="1" max="3650" style="width:64px; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:6px; padding:5px;" onchange="serGuardarDias(this.value)"></label></div>' +
+        '<div style="' + PC_CAJA + '"><b style="color:var(--tt-ffffff,#fff);">Productos con garantia automatica en el comprobante</b>' +
+        '<div style="font-size:12px; color:var(--tt-94a3b8,#94a3b8); margin:3px 0 6px;">Al cobrar un pedido (en el movil o en la PC), el comprobante saldra con la garantia de estos productos.</div>' +
+        '<input id="serGQ" type="text" placeholder="Buscar producto o SKU para agregar" oninput="serGBuscar()" style="width:100%; box-sizing:border-box; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:8px; font-size:13px;">' +
+        '<div id="serGRes"></div><div id="serGSel" style="margin-top:6px;"></div></div>' +
         '<div id="serRes" style="font-size:13px; color:var(--tt-94a3b8,#94a3b8);">Cargando...</div>';
+      serGCargar();
       serBuscar();
       setTimeout(function () { const q = document.getElementById('serQ'); if (q) q.focus(); }, 50);
     }
+    let serGSkus = [];
+    async function serGCargar() {
+      const r = await pcApi('/api/series/buscar?q=%20');
+      serGSkus = (r.d && r.d.garantiaSkus) || [];
+      serGPintar();
+      if (!consultaLista.length) { try { await cargarConsulta(); } catch (e) {} }
+    }
+    function serGPintar() {
+      const el = document.getElementById('serGSel'); if (!el) return;
+      el.innerHTML = serGSkus.length ? serGSkus.map(function (g, i) {
+        return '<span style="display:inline-block; margin:2px 4px 2px 0; padding:4px 8px; border-radius:99px; background:var(--tt-0f172a,#0f172a); border:1px solid var(--tt-334155,#334155); font-size:12px;">' + escaparHtml(g.nombre || g.sku) + ' <a href="javascript:void(0)" style="color:var(--tt-f87171,#f87171); text-decoration:none;" onclick="serGQuitar(' + i + ')">&times;</a></span>';
+      }).join('') : '<span style="font-size:12px; color:var(--tt-94a3b8,#94a3b8);">Ningun producto elegido: no sale garantia automatica.</span>';
+    }
+    function serGBuscar() {
+      const q = normalizar((document.getElementById('serGQ') || {}).value || '').trim();
+      const cont = document.getElementById('serGRes'); if (!cont) return;
+      if (q.length < 2) { cont.innerHTML = ''; return; }
+      const pal = q.split(' ').filter(Boolean);
+      const ya = {}; serGSkus.forEach(function (g) { ya[g.sku] = true; });
+      const h = consultaLista.filter(function (x) {
+        if (!x[0] || ya[String(x[0])]) return false;
+        const t = normalizar((x[1] || '') + ' ' + (x[0] || ''));
+        return pal.every(function (w) { return t.indexOf(w) >= 0; });
+      }).slice(0, 6);
+      cont.innerHTML = h.map(function (x) {
+        return '<div class="np-resultado" style="cursor:pointer;" onclick="serGAgregar(' + escaparHtml(JSON.stringify([String(x[0]), String(x[1])])).replace(/"/g, '&quot;') + ')"><span style="flex:1; min-width:0;">' + escaparHtml(x[1]) + '<br><small style="color:var(--tt-94a3b8,#94a3b8);">' + escaparHtml(x[0]) + '</small></span><b>+</b></div>';
+      }).join('') || '<div class="np-vacio">Sin resultados.</div>';
+    }
+    async function serGGuardar() {
+      const r = await pcApi('/api/series/config', { skus: serGSkus });
+      if (!r.ok) alert(r.d.error || 'No se pudo guardar.');
+      serGPintar(); serGBuscar();
+    }
+    function serGAgregar(par) {
+      if (serGSkus.some(function (g) { return g.sku === par[0]; })) return;
+      serGSkus.push({ sku: par[0], nombre: par[1] });
+      const q = document.getElementById('serGQ'); if (q) q.value = '';
+      serGGuardar();
+    }
+    function serGQuitar(i) { serGSkus.splice(i, 1); serGGuardar(); }
     async function serGuardarDias(v) {
       const r = await pcApi('/api/series/config', { dias: Number(v) });
       if (!r.ok) alert(r.d.error || 'No se pudo guardar.'); else serBuscar();
@@ -15411,13 +15494,17 @@ TT.iniciar('vendedor');
       });
       // Total
       let yTot = yc + 23;
-      if (yTot + 190 > DH) { nuevaPagina(); yTot = 90; }
+      const gar = (d.garantia || []);
+      const hGar = gar.length ? gar.length * 24 + 30 : 0;
+      if (yTot + 190 + hGar > DH) { nuevaPagina(); yTot = 90; }
       linea(yTot, 4);
       texto('Total', 544, yTot + 43, 28, 'right');
       texto('$' + montoRecibo(d.total), 854, yTot + 43, 32, 'right');
+      // Garantia automatica
+      gar.forEach(function (l, i) { texto(l, IZQ, yTot + 100 + i * 24, 17, 'left', i === 0 ? '600' : '400'); });
       // Pie
       const pie = partir(neg.pie || '', 16, 760);
-      pie.forEach(function (l, i) { if (l) texto(l, 461, yTot + 178 + i * 24, 16, 'center'); });
+      pie.forEach(function (l, i) { if (l) texto(l, 461, yTot + 178 + hGar + i * 24, 16, 'center'); });
 
       const paginas = lienzos.map(function (c) {
         const bin = atob(c.toDataURL('image/jpeg', 0.92).split(',')[1]);
@@ -25930,7 +26017,7 @@ while ($listener.IsListening) {
                 Enviar-Json $context @{ ok = $false; error = "Solo desde la PC." } 403
             } else {
                 $qSer = [string]$request.QueryString["q"]
-                Enviar-Json $context @{ ok = $true; dias = [int]$global:garantiaDias; items = @(Buscar-Series $qSer) } 200 4
+                Enviar-Json $context @{ ok = $true; dias = [int]$global:garantiaDias; garantiaSkus = @($global:garantiaSkus); items = @(Buscar-Series $qSer) } 200 4
             }
         } elseif ($method -eq "POST" -and $path -eq "/api/series/config") {
             $readerSc = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
@@ -25940,13 +26027,19 @@ while ($listener.IsListening) {
                 Enviar-Json $context @{ ok = $false; error = "Solo desde la PC." } 403
             } else {
                 $nSc = 0
-                try { $nSc = [int](($bodySc | ConvertFrom-Json).dias) } catch { $nSc = 0 }
-                if ($nSc -lt 1 -or $nSc -gt 3650) {
+                $dSc = $null
+                try { $dSc = $bodySc | ConvertFrom-Json } catch {}
+                $hayDias = $false
+                try { if ($null -ne $dSc.dias) { $hayDias = $true; $nSc = [int]$dSc.dias } } catch { $nSc = 0 }
+                $haySkus = $false
+                try { if ($dSc.PSObject.Properties.Name -contains 'skus') { $haySkus = $true } } catch {}
+                if ($hayDias -and ($nSc -lt 1 -or $nSc -gt 3650)) {
                     Enviar-Json $context @{ ok = $false; error = "Pon un numero de dias entre 1 y 3650." } 400
                 } else {
-                    $global:garantiaDias = $nSc
+                    if ($hayDias) { $global:garantiaDias = $nSc }
+                    if ($haySkus) { $global:garantiaSkus = @($dSc.skus | Where-Object { $_ -and $_.sku } | Select-Object -First 300 | ForEach-Object { [pscustomobject]@{ sku = [string]$_.sku; nombre = [string]$_.nombre } }) }
                     Guardar-GarantiaCfg
-                    Enviar-Json $context @{ ok = $true; dias = $nSc } 200 3
+                    Enviar-Json $context @{ ok = $true; dias = [int]$global:garantiaDias; garantiaSkus = @($global:garantiaSkus) } 200 4
                 }
             }
         } elseif ($method -eq "GET" -and $path -eq "/auditoria") {
@@ -26848,7 +26941,7 @@ while ($listener.IsListening) {
                 $fechaD = [string]$pedidoRd.hora
                 if ($fechaD.Length -ge 10) { $fechaD = $fechaD.Substring(0, 10) }
                 $negD = @{ nombre = [string]$rcD.nombre; nit = [string]$rcD.nit; direccion = [string]$rcD.direccion; telefono = [string]$rcD.telefono; extra = [string]$rcD.encabezadoExtra; pie = [string]$rcD.pie }
-                Enviar-Json $context @{ ok = $true; id = [int]$pedidoRd.id; fecha = $fechaD; estado = [string]$pedidoRd.estado; vendedor = [string]$pedidoRd.vendedor; cliente = [string]$pedidoRd.clienteNombre; metodo = [string]$pedidoRd.metodoPago; negocio = $negD; logo = $logoD; items = @($itemsD.ToArray()); total = [math]::Round($totalD, 2) } 200 5
+                Enviar-Json $context @{ ok = $true; id = [int]$pedidoRd.id; fecha = $fechaD; estado = [string]$pedidoRd.estado; vendedor = [string]$pedidoRd.vendedor; cliente = [string]$pedidoRd.clienteNombre; metodo = [string]$pedidoRd.metodoPago; negocio = $negD; logo = $logoD; items = @($itemsD.ToArray()); garantia = @(Lineas-Garantia $pedidoRd); total = [math]::Round($totalD, 2) } 200 5
             }
 
         } elseif ($method -eq "GET" -and $path -match "^/api/pedidos/(\d+)/recibo-texto$") {

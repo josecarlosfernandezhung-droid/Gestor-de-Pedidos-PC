@@ -21,6 +21,8 @@ namespace TotoLic
         static string _modo = "";          // "licencia", "prueba" o "vencida"
         static string _motivo = "";        // por que esta cerrado (para mostrarlo en pantalla)
         static string _licMsg = "";        // problema de la licencia escrita (si la hay)
+        static string _func = "";          // funciones de la licencia activa ("" = todas)
+        static string _fnParsed = "";      // funciones de la ultima clave leida
         static DateTime _trialWrote = DateTime.MinValue;
         static readonly object _lk = new object();
         const string RegPath = @"SOFTWARE\TotoTools";
@@ -43,6 +45,8 @@ namespace TotoLic
         public static string Modo() { return _modo; }
         public static string Motivo() { return _motivo; }
         public static string Cliente() { return _cli; }
+        // Funciones incluidas en la licencia: "" = todas; "axis,pos" = solo esas; "ninguna" = ninguna.
+        public static string Funciones() { return _modo == "licencia" ? _func : ""; }
 
         // ---------- codigo de esta PC ----------
         static string MachineRaw()
@@ -116,12 +120,37 @@ namespace TotoLic
                 byte[] sig = UnB64(p[1]);
                 if (!Firma(data, sig)) { err = "Licencia no valida (firma incorrecta)."; return false; }
                 string[] f = Encoding.UTF8.GetString(data).Split('|');
-                if (f.Length < 5 || f[0] != "TT1") { err = "Licencia no valida."; return false; }
-                if (f[1] != MachineRaw()) { err = "Esta licencia es de otra PC."; return false; }
-                exp = DateTime.ParseExact(f[3], "yyyyMMdd", CultureInfo.InvariantCulture);
-                try { ini = DateTime.ParseExact(f[2], "yyyyMMdd", CultureInfo.InvariantCulture); } catch { ini = DateTime.MinValue; }
-                cli = f[4];
-                return true;
+                _fnParsed = "";
+                if (f.Length >= 5 && f[0] == "TT1")
+                {
+                    if (f[1] != MachineRaw()) { err = "Esta licencia es de otra PC."; return false; }
+                    exp = DateTime.ParseExact(f[3], "yyyyMMdd", CultureInfo.InvariantCulture);
+                    try { ini = DateTime.ParseExact(f[2], "yyyyMMdd", CultureInfo.InvariantCulture); } catch { ini = DateTime.MinValue; }
+                    cli = f[4];
+                    return true;
+                }
+                // Generador nuevo: TT2|PRODUCTO|PC|inicio|vence|cliente [ marca F= con las funciones ]
+                if (f.Length >= 6 && f[0] == "TT2")
+                {
+                    if (f[1] != "PEDIDOS" && f[1] != "AMBOS") { err = "Esta licencia no incluye el Servidor de pedidos."; return false; }
+                    if (f[2] != MachineRaw()) { err = "Esta licencia es de otra PC."; return false; }
+                    ini = DateTime.ParseExact(f[3], "yyyyMMdd", CultureInfo.InvariantCulture);
+                    exp = DateTime.ParseExact(f[4], "yyyyMMdd", CultureInfo.InvariantCulture);
+                    string nom = f[5];
+                    string sec = "\u00A7";
+                    int i0 = nom.IndexOf(sec + "F=", StringComparison.Ordinal);
+                    if (i0 >= 0)
+                    {
+                        int j0 = nom.IndexOf(sec, i0 + 3, StringComparison.Ordinal);
+                        _fnParsed = (j0 > i0 ? nom.Substring(i0 + 3, j0 - (i0 + 3)) : nom.Substring(i0 + 3)).Trim();
+                        nom = nom.Substring(0, i0);
+                    }
+                    cli = nom.Trim();
+                    return true;
+                }
+                if (f.Length >= 1 && f[0] == "TT3") { err = "Esta licencia es del panel de catalogo, no del servidor."; return false; }
+                err = "Licencia no valida.";
+                return false;
             }
             catch { err = "Licencia ilegible."; return false; }
         }
@@ -331,6 +360,7 @@ namespace TotoLic
             {
                 string err;
                 bool leido = Leer(token, out exp, out cli, out err);
+                _func = leido ? _fnParsed : "";
                 if (leido && bonus > 0) exp = exp.AddDays(bonus);
                 if (!leido) lmsg = err;
                 else if (DateTime.Now >= exp) lmsg = "La licencia vencio el " + exp.ToString("dd/MM/yyyy") + ".";
@@ -394,11 +424,11 @@ namespace TotoLic
             if (UsadaTiene(token)) { msg = "Esa licencia ya se uso en esta PC."; return false; }
             // Renovar antes de vencer: los dias que quedan se suman a los de la licencia nueva.
             int bonus = 0;
-            if (oldVig && ini > DateTime.MinValue && exp > ini)
+            if (oldVig)
             {
-                int dias = (int)Math.Round((exp - ini).TotalDays);
-                DateTime sumada = oldExp.AddDays(dias);
-                int b = (int)Math.Ceiling((sumada - exp).TotalDays);
+                DateTime desde = DateTime.Now;
+                if (ini > desde) desde = ini;
+                int b = (int)Math.Ceiling((oldExp - desde).TotalDays);
                 if (b > 0 && b <= 3650) bonus = b;
             }
             File.WriteAllText(f, ArchivoLic(token, bonus));
