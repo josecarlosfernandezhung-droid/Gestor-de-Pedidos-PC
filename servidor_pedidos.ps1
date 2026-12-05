@@ -4301,6 +4301,24 @@ function Es-PeticionPC($request) {
     try { if ([System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address)) { return $true } } catch { return $false }
     try { return (Admin-TokenValido $request) } catch { return $false }
 }
+# Cobrar un pedido pendiente desde la caja (PC) exige la clave de administrador (la misma de "PIN de vendedores"). Sin clave definida no se pide.
+function Estado-ClaveAdminCobro($request, $data) {
+    if ([string]::IsNullOrEmpty($global:posClaveHash)) { return "ok" }
+    $c = ""
+    try { $c = ([string]$data.claveAdmin).Trim() } catch { $c = "" }
+    if (-not $c) { return "falta" }
+    $ip = ""
+    try { $ip = [string]$request.RemoteEndPoint.Address } catch {}
+    $esLoop = $false
+    try { $esLoop = [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address) } catch {}
+    if ((-not $esLoop) -and ((Pos-Bloqueado $ip) -gt 0)) { return "espera" }
+    if ((Pos-Hash $c) -eq $global:posClaveHash) {
+        try { if ($global:posIntentos.ContainsKey($ip)) { $global:posIntentos.Remove($ip) } } catch {}
+        return "ok"
+    }
+    if (-not $esLoop) { try { Pos-Fallo $ip } catch {} }
+    return "mala"
+}
 function Origen-Peticion($request) {
     try {
         if ([System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address)) { return "PC" }
@@ -8479,6 +8497,22 @@ TT.iniciar('pc');
       } catch (e) { mostrarBanner('No se pudo deshacer (revisa la conexion).'); }
     }
 
+    // Pide la clave de administrador (campo de contrasena) para cobrar en caja. Devuelve el texto o null si cancela.
+    function pedirClaveAdminCobro(aviso) {
+      return new Promise(function (res) {
+        const o = document.createElement('div');
+        o.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483600;background:rgba(2,6,23,.85);display:flex;align-items:center;justify-content:center;padding:16px;font-family:Arial,sans-serif';
+        o.innerHTML = '<div style="background:#1e293b;color:#fff;border:1px solid #475569;border-radius:16px;padding:20px;max-width:360px;width:100%"><div style="font-size:17px;font-weight:800;margin-bottom:4px">Clave de administrador</div><div style="font-size:13px;color:#cbd5e1;margin-bottom:10px">Hace falta para cobrar un pedido en caja.</div><input id="ttCobClave" type="password" autocomplete="off" style="width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:16px"><div id="ttCobMsg" style="font-size:12px;color:#fca5a5;min-height:16px;margin-top:6px"></div><div style="display:flex;gap:8px;margin-top:8px"><button id="ttCobNo" type="button" style="flex:1;padding:10px;border:none;border-radius:8px;background:#475569;color:#fff;font-weight:700;cursor:pointer">Cancelar</button><button id="ttCobOk" type="button" style="flex:1;padding:10px;border:none;border-radius:8px;background:#16a34a;color:#fff;font-weight:700;cursor:pointer">Cobrar</button></div></div>';
+        document.body.appendChild(o);
+        const inp = o.querySelector('#ttCobClave');
+        o.querySelector('#ttCobMsg').textContent = aviso || '';
+        function cerrar(v) { if (o.parentNode) o.parentNode.removeChild(o); res(v); }
+        o.querySelector('#ttCobOk').onclick = function () { const v = inp.value.trim(); if (!v) { o.querySelector('#ttCobMsg').textContent = 'Escribe la clave.'; return; } cerrar(v); };
+        o.querySelector('#ttCobNo').onclick = function () { cerrar(null); };
+        inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') o.querySelector('#ttCobOk').click(); else if (e.key === 'Escape') cerrar(null); });
+        setTimeout(function () { inp.focus(); }, 50);
+      });
+    }
     async function cobrar(id, metodoEsperado, totalCobrado, metodoCaja) {
       // La caja YA NO escribe cuanto dio el cliente: eso solo lo pone el
       // vendedor cuando el mismo cobra un pedido pendiente desde su movil
@@ -8491,8 +8525,17 @@ TT.iniciar('pc');
         // vendedor dejo en el pedido (Efectivo o Transferencia x2). Manda el
         // que tiene en pantalla para que el servidor avise si el vendedor
         // lo cambio justo antes.
-        const res = await fetch('/api/pedidos/' + id + '/cobrar', { method:'POST', body: JSON.stringify({ metodoEsperado, metodoCaja }) });
-        const data = await res.json().catch(() => null);
+        let claveAdmin = '', res = null, data = null;
+        for (let intento = 0; intento < 4; intento++) {
+          res = await fetch('/api/pedidos/' + id + '/cobrar', { method:'POST', body: JSON.stringify({ metodoEsperado, metodoCaja, claveAdmin }) });
+          data = await res.json().catch(() => null);
+          if (res.status === 403 && data && data.requiereClaveAdmin) {
+            claveAdmin = await pedirClaveAdminCobro(data.motivo === 'falta' ? '' : data.error);
+            if (claveAdmin === null) return;
+            continue;
+          }
+          break;
+        }
         if (!res.ok || !data || !data.ok) alert((data && data.error) || 'No se pudo cobrar el pedido.');
         cargarPedidos();
       } catch(e) { alert('No se pudo actualizar el pedido.'); }
@@ -21774,10 +21817,52 @@ try{if(localStorage.getItem('tt_lic_bloq')==='1')window.addEventListener('DOMCon
 setInterval(aviso,300000);window.addEventListener('load',aviso);})();</script>
 '@
 
+$global:appModoJs = @'
+<style id="tt-app-modo">
+html,body{-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none}
+*{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+input,textarea,select,[contenteditable="true"],.ttcopiable,.ttcopiable *{-webkit-user-select:text;user-select:text}
+img{-webkit-user-drag:none}
+[data-desc="1"]{display:none !important}
+</style>
+<script>(function(){
+function esCampo(t){
+  try { if (t && t.nodeType === 3) t = t.parentElement; return !!(t && t.closest && t.closest('input,textarea,select,[contenteditable="true"],.ttcopiable')); } catch (e) { return false; }
+}
+document.addEventListener('contextmenu', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+document.addEventListener('selectstart', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+document.addEventListener('dragstart', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+// Carteles de aviso (sin conexion, pedido sin enviar...): se descartan deslizando hacia un lado.
+var IDS = ['barraSinRed', 'bannerRed', 'colaOfflineAviso'];
+function conf(el) {
+  if (el.__sw) return; el.__sw = 1;
+  var x0 = 0, y0 = 0, dx = 0, mov = false, act = false;
+  el.addEventListener('touchstart', function (e) { var t = e.touches[0]; x0 = t.clientX; y0 = t.clientY; dx = 0; mov = false; act = true; el.style.transition = 'none'; }, { passive: true });
+  el.addEventListener('touchmove', function (e) {
+    if (!act) return; var t = e.touches[0], ax = t.clientX - x0, ay = t.clientY - y0;
+    if (!mov && Math.abs(ax) > 10 && Math.abs(ax) > Math.abs(ay)) mov = true;
+    if (mov) { dx = ax; el.style.transform = 'translateX(' + dx + 'px)'; el.style.opacity = String(Math.max(0.25, 1 - Math.abs(dx) / 300)); }
+  }, { passive: true });
+  el.addEventListener('touchend', function () {
+    act = false;
+    if (mov && Math.abs(dx) > 70) {
+      el.style.transition = 'transform .18s,opacity .18s'; el.style.transform = 'translateX(' + (dx > 0 ? '110%' : '-110%') + ')'; el.style.opacity = '0';
+      setTimeout(function () { el.__dt = el.textContent; el.setAttribute('data-desc', '1'); el.style.transition = ''; el.style.transform = ''; el.style.opacity = ''; }, 190);
+    } else { el.style.transition = 'transform .15s,opacity .15s'; el.style.transform = ''; el.style.opacity = ''; }
+    mov = false;
+  }, { passive: true });
+  // El cartel vuelve solo cuando cambia su mensaje (por ejemplo al recuperar la conexion).
+  new MutationObserver(function () {
+    if (el.getAttribute('data-desc') === '1' && el.textContent !== el.__dt) { el.removeAttribute('data-desc'); el.__dt = ''; }
+  }).observe(el, { childList: true, characterData: true, subtree: true });
+}
+setInterval(function () { IDS.forEach(function (id) { var el = document.getElementById(id); if (el) conf(el); }); }, 800);
+})();</script>
+'@
 function Inyectar-Guardian([string]$html) {
     $i = $html.IndexOf("<head>")
     if ($i -lt 0) { return $html }
-    return $html.Insert($i + 6, $global:licGuardJs)
+    return $html.Insert($i + 6, $global:licGuardJs + $global:appModoJs)
 }
 $global:extrasHtml = @'
 <style id="ttx-estilos">
@@ -25886,8 +25971,13 @@ while ($listener.IsListening) {
                 # en el Panel hasta que la caja lo confirme.
                 $esLocal = (Es-PeticionPC $request)
                 $cobroCaja = $esLocal -and -not ($data -and $data.metodoPago)
+                $estClave = "ok"
+                if ($cobroCaja) { $estClave = Estado-ClaveAdminCobro $request $data }
                 if ((-not $cobroCaja) -and -not (Pin-Valido $pedido.vendedor $data.pin)) {
                     Enviar-Respuesta -Context $context -Body (@{ ok = $false; error = "PIN incorrecto."; requierePin = $true } | ConvertTo-Json) -ContentType "application/json; charset=utf-8" -StatusCode 403
+                } elseif ($estClave -ne "ok") {
+                    $msgCl = switch ($estClave) { "mala" { "Clave de administrador incorrecta." } "espera" { "Demasiados intentos. Espera un momento." } default { "Escribe la clave de administrador para cobrar en caja." } }
+                    Enviar-Respuesta -Context $context -Body (@{ ok = $false; error = $msgCl; requiereClaveAdmin = $true; motivo = $estClave } | ConvertTo-Json) -ContentType "application/json; charset=utf-8" -StatusCode 403
                 } else {
                 $metodo = if ($data -and $data.metodoPago) { [string]$data.metodoPago } elseif ($pedido.metodoPago) { [string]$pedido.metodoPago } else { "Efectivo" }
                 $metodoAntes = $metodo
