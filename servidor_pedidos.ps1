@@ -7670,11 +7670,12 @@ $htmlPC = @'
 <html lang="es">
 <head>
 <style id="tt-app-modo">
-html,body{-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none}
+html,body{-webkit-tap-highlight-color:transparent}
 html,body,*{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important}
 input,textarea,[contenteditable="true"],.ttcopiable,.ttcopiable *{-webkit-user-select:text !important;user-select:text !important}
 img{-webkit-user-drag:none}
 [data-desc="1"]{display:none !important}
+#barraSinRed,#bannerRed,#colaOfflineAviso{touch-action:pan-y}
 </style>
 <script>(function(){
 if (window.__ttApp) return; window.__ttApp = 1;
@@ -7698,6 +7699,8 @@ function conf(el) {
     if (!mov && Math.abs(ax) > 10 && Math.abs(ax) > Math.abs(ay)) mov = true;
     if (mov) { dx = ax; el.style.transform = 'translateX(' + dx + 'px)'; el.style.opacity = String(Math.max(0.25, 1 - Math.abs(dx) / 300)); }
   }, { passive: true });
+  el.style.touchAction = 'pan-y';
+  el.addEventListener('touchcancel', function () { act = false; mov = false; el.style.transform = ''; el.style.opacity = ''; }, { passive: true });
   el.addEventListener('touchend', function () {
     act = false;
     if (mov && Math.abs(dx) > 70) {
@@ -12664,21 +12667,6 @@ TT.iniciar('pc');
         st.textContent = '[id$="Overlay"] > div, #panelCampana, #listaCampana, #diagCaja { overscroll-behavior: contain; }';
         document.head.appendChild(st);
       } catch (e) {}
-      let bloqueado = false;
-      function hayVentanaAbierta() {
-        const l = document.querySelectorAll('[id$="Overlay"], #panelCampana');
-        for (let i = 0; i < l.length; i++) { if (window.getComputedStyle(l[i]).display !== 'none') return true; }
-        return false;
-      }
-      setInterval(function () {
-        try {
-          const b = hayVentanaAbierta();
-          if (b === bloqueado) return;
-          bloqueado = b;
-          document.documentElement.style.overflow = b ? 'hidden' : '';
-          document.body.style.overflow = b ? 'hidden' : '';
-        } catch (e) {}
-      }, 250);
     })();
     revisarMensajesPC();
 
@@ -13483,11 +13471,12 @@ $htmlVendedor = @'
 <html lang="es">
 <head>
 <style id="tt-app-modo">
-html,body{-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none}
+html,body{-webkit-tap-highlight-color:transparent}
 html,body,*{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important}
 input,textarea,[contenteditable="true"],.ttcopiable,.ttcopiable *{-webkit-user-select:text !important;user-select:text !important}
 img{-webkit-user-drag:none}
 [data-desc="1"]{display:none !important}
+#barraSinRed,#bannerRed,#colaOfflineAviso{touch-action:pan-y}
 </style>
 <script>(function(){
 if (window.__ttApp) return; window.__ttApp = 1;
@@ -13511,6 +13500,8 @@ function conf(el) {
     if (!mov && Math.abs(ax) > 10 && Math.abs(ax) > Math.abs(ay)) mov = true;
     if (mov) { dx = ax; el.style.transform = 'translateX(' + dx + 'px)'; el.style.opacity = String(Math.max(0.25, 1 - Math.abs(dx) / 300)); }
   }, { passive: true });
+  el.style.touchAction = 'pan-y';
+  el.addEventListener('touchcancel', function () { act = false; mov = false; el.style.transform = ''; el.style.opacity = ''; }, { passive: true });
   el.addEventListener('touchend', function () {
     act = false;
     if (mov && Math.abs(dx) > 70) {
@@ -17703,21 +17694,6 @@ TT.iniciar('vendedor');
         st.textContent = '[id$="Overlay"] > div, #panelCampana, #listaCampana, #diagCaja { overscroll-behavior: contain; }';
         document.head.appendChild(st);
       } catch (e) {}
-      let bloqueado = false;
-      function hayVentanaAbierta() {
-        const l = document.querySelectorAll('[id$="Overlay"], #panelCampana');
-        for (let i = 0; i < l.length; i++) { if (window.getComputedStyle(l[i]).display !== 'none') return true; }
-        return false;
-      }
-      setInterval(function () {
-        try {
-          const b = hayVentanaAbierta();
-          if (b === bloqueado) return;
-          bloqueado = b;
-          document.documentElement.style.overflow = b ? 'hidden' : '';
-          document.body.style.overflow = b ? 'hidden' : '';
-        } catch (e) {}
-      }, 250);
     })();
     nombreInput.addEventListener('change', revisarPermisos);
 
@@ -21909,11 +21885,12 @@ setInterval(aviso,300000);window.addEventListener('load',aviso);})();</script>
 
 $global:appModoJs = @'
 <style id="tt-app-modo">
-html,body{-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none}
+html,body{-webkit-tap-highlight-color:transparent}
 html,body,*{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important}
 input,textarea,[contenteditable="true"],.ttcopiable,.ttcopiable *{-webkit-user-select:text !important;user-select:text !important}
 img{-webkit-user-drag:none}
 [data-desc="1"]{display:none !important}
+#barraSinRed,#bannerRed,#colaOfflineAviso{touch-action:pan-y}
 </style>
 <script>(function(){
 if (window.__ttApp) return; window.__ttApp = 1;
@@ -21937,6 +21914,8 @@ function conf(el) {
     if (!mov && Math.abs(ax) > 10 && Math.abs(ax) > Math.abs(ay)) mov = true;
     if (mov) { dx = ax; el.style.transform = 'translateX(' + dx + 'px)'; el.style.opacity = String(Math.max(0.25, 1 - Math.abs(dx) / 300)); }
   }, { passive: true });
+  el.style.touchAction = 'pan-y';
+  el.addEventListener('touchcancel', function () { act = false; mov = false; el.style.transform = ''; el.style.opacity = ''; }, { passive: true });
   el.addEventListener('touchend', function () {
     act = false;
     if (mov && Math.abs(dx) > 70) {
