@@ -942,7 +942,7 @@ const CACHE_FOTOS = 'fotos-catalogo-v1';
 // La app del vendedor (y lo que necesita para abrir) se guarda en el telefono:
 // si la PC esta apagada, se abre la ultima copia. Solo se usa la copia cuando
 // NO hay red; si la PC responde (aunque sea con licencia vencida) manda la PC.
-const CACHE_APP = 'app-vendedor-v1';
+const CACHE_APP = 'app-vendedor-v2';
 const ARCHIVOS_APP = ['/vendedor', '/xlsx.js', '/manifest-vendedor.json', '/icon-192.png', '/icon-512.png'];
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -7669,6 +7669,51 @@ $htmlPC = @'
 <!DOCTYPE html>
 <html lang="es">
 <head>
+<style id="tt-app-modo">
+html,body{-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none}
+html,body,*{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important}
+input,textarea,[contenteditable="true"],.ttcopiable,.ttcopiable *{-webkit-user-select:text !important;user-select:text !important}
+img{-webkit-user-drag:none}
+[data-desc="1"]{display:none !important}
+</style>
+<script>(function(){
+if (window.__ttApp) return; window.__ttApp = 1;
+function esCampo(t){
+  try { if (t && t.nodeType === 3) t = t.parentElement; return !!(t && t.closest && t.closest('input,textarea,select,[contenteditable="true"],.ttcopiable')); } catch (e) { return false; }
+}
+document.addEventListener('selectionchange', function () {
+  try { var s = window.getSelection(); if (s && !s.isCollapsed && !esCampo(s.anchorNode)) s.removeAllRanges(); } catch (e) {}
+});
+document.addEventListener('contextmenu', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+document.addEventListener('selectstart', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+document.addEventListener('dragstart', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+// Carteles de aviso (sin conexion, pedido sin enviar...): se descartan deslizando hacia un lado.
+var IDS = ['barraSinRed', 'bannerRed', 'colaOfflineAviso'];
+function conf(el) {
+  if (el.__sw) return; el.__sw = 1;
+  var x0 = 0, y0 = 0, dx = 0, mov = false, act = false;
+  el.addEventListener('touchstart', function (e) { var t = e.touches[0]; x0 = t.clientX; y0 = t.clientY; dx = 0; mov = false; act = true; el.style.transition = 'none'; }, { passive: true });
+  el.addEventListener('touchmove', function (e) {
+    if (!act) return; var t = e.touches[0], ax = t.clientX - x0, ay = t.clientY - y0;
+    if (!mov && Math.abs(ax) > 10 && Math.abs(ax) > Math.abs(ay)) mov = true;
+    if (mov) { dx = ax; el.style.transform = 'translateX(' + dx + 'px)'; el.style.opacity = String(Math.max(0.25, 1 - Math.abs(dx) / 300)); }
+  }, { passive: true });
+  el.addEventListener('touchend', function () {
+    act = false;
+    if (mov && Math.abs(dx) > 70) {
+      el.style.transition = 'transform .18s,opacity .18s'; el.style.transform = 'translateX(' + (dx > 0 ? '110%' : '-110%') + ')'; el.style.opacity = '0';
+      setTimeout(function () { el.__dt = el.textContent; el.setAttribute('data-desc', '1'); el.style.transition = ''; el.style.transform = ''; el.style.opacity = ''; }, 190);
+    } else { el.style.transition = 'transform .15s,opacity .15s'; el.style.transform = ''; el.style.opacity = ''; }
+    mov = false;
+  }, { passive: true });
+  // El cartel vuelve solo cuando cambia su mensaje (por ejemplo al recuperar la conexion).
+  new MutationObserver(function () {
+    if (el.getAttribute('data-desc') === '1' && el.textContent !== el.__dt) { el.removeAttribute('data-desc'); el.__dt = ''; }
+  }).observe(el, { childList: true, characterData: true, subtree: true });
+}
+setInterval(function () { IDS.forEach(function (id) { var el = document.getElementById(id); if (el) conf(el); }); }, 800);
+})();</script>
+
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Panel de Pedidos</title>
@@ -13437,6 +13482,51 @@ $htmlVendedor = @'
 <!DOCTYPE html>
 <html lang="es">
 <head>
+<style id="tt-app-modo">
+html,body{-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none}
+html,body,*{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important}
+input,textarea,[contenteditable="true"],.ttcopiable,.ttcopiable *{-webkit-user-select:text !important;user-select:text !important}
+img{-webkit-user-drag:none}
+[data-desc="1"]{display:none !important}
+</style>
+<script>(function(){
+if (window.__ttApp) return; window.__ttApp = 1;
+function esCampo(t){
+  try { if (t && t.nodeType === 3) t = t.parentElement; return !!(t && t.closest && t.closest('input,textarea,select,[contenteditable="true"],.ttcopiable')); } catch (e) { return false; }
+}
+document.addEventListener('selectionchange', function () {
+  try { var s = window.getSelection(); if (s && !s.isCollapsed && !esCampo(s.anchorNode)) s.removeAllRanges(); } catch (e) {}
+});
+document.addEventListener('contextmenu', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+document.addEventListener('selectstart', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+document.addEventListener('dragstart', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
+// Carteles de aviso (sin conexion, pedido sin enviar...): se descartan deslizando hacia un lado.
+var IDS = ['barraSinRed', 'bannerRed', 'colaOfflineAviso'];
+function conf(el) {
+  if (el.__sw) return; el.__sw = 1;
+  var x0 = 0, y0 = 0, dx = 0, mov = false, act = false;
+  el.addEventListener('touchstart', function (e) { var t = e.touches[0]; x0 = t.clientX; y0 = t.clientY; dx = 0; mov = false; act = true; el.style.transition = 'none'; }, { passive: true });
+  el.addEventListener('touchmove', function (e) {
+    if (!act) return; var t = e.touches[0], ax = t.clientX - x0, ay = t.clientY - y0;
+    if (!mov && Math.abs(ax) > 10 && Math.abs(ax) > Math.abs(ay)) mov = true;
+    if (mov) { dx = ax; el.style.transform = 'translateX(' + dx + 'px)'; el.style.opacity = String(Math.max(0.25, 1 - Math.abs(dx) / 300)); }
+  }, { passive: true });
+  el.addEventListener('touchend', function () {
+    act = false;
+    if (mov && Math.abs(dx) > 70) {
+      el.style.transition = 'transform .18s,opacity .18s'; el.style.transform = 'translateX(' + (dx > 0 ? '110%' : '-110%') + ')'; el.style.opacity = '0';
+      setTimeout(function () { el.__dt = el.textContent; el.setAttribute('data-desc', '1'); el.style.transition = ''; el.style.transform = ''; el.style.opacity = ''; }, 190);
+    } else { el.style.transition = 'transform .15s,opacity .15s'; el.style.transform = ''; el.style.opacity = ''; }
+    mov = false;
+  }, { passive: true });
+  // El cartel vuelve solo cuando cambia su mensaje (por ejemplo al recuperar la conexion).
+  new MutationObserver(function () {
+    if (el.getAttribute('data-desc') === '1' && el.textContent !== el.__dt) { el.removeAttribute('data-desc'); el.__dt = ''; }
+  }).observe(el, { childList: true, characterData: true, subtree: true });
+}
+setInterval(function () { IDS.forEach(function (id) { var el = document.getElementById(id); if (el) conf(el); }); }, 800);
+})();</script>
+
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>Tomar Pedido</title>
@@ -21820,15 +21910,19 @@ setInterval(aviso,300000);window.addEventListener('load',aviso);})();</script>
 $global:appModoJs = @'
 <style id="tt-app-modo">
 html,body{-webkit-tap-highlight-color:transparent;overscroll-behavior-y:none}
-*{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
-input,textarea,select,[contenteditable="true"],.ttcopiable,.ttcopiable *{-webkit-user-select:text;user-select:text}
+html,body,*{-webkit-user-select:none !important;user-select:none !important;-webkit-touch-callout:none !important}
+input,textarea,[contenteditable="true"],.ttcopiable,.ttcopiable *{-webkit-user-select:text !important;user-select:text !important}
 img{-webkit-user-drag:none}
 [data-desc="1"]{display:none !important}
 </style>
 <script>(function(){
+if (window.__ttApp) return; window.__ttApp = 1;
 function esCampo(t){
   try { if (t && t.nodeType === 3) t = t.parentElement; return !!(t && t.closest && t.closest('input,textarea,select,[contenteditable="true"],.ttcopiable')); } catch (e) { return false; }
 }
+document.addEventListener('selectionchange', function () {
+  try { var s = window.getSelection(); if (s && !s.isCollapsed && !esCampo(s.anchorNode)) s.removeAllRanges(); } catch (e) {}
+});
 document.addEventListener('contextmenu', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
 document.addEventListener('selectstart', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
 document.addEventListener('dragstart', function (e) { if (!esCampo(e.target)) e.preventDefault(); }, true);
