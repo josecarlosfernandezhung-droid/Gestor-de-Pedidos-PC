@@ -1662,7 +1662,7 @@ function Calcular-CierreDia([int]$dias) {
     $inv2 = [System.Globalization.CultureInfo]::InvariantCulture
     # Desglose por producto (como el "desglose de ventas de mercancias" de AxisPOS): cantidad en AxisPOS contra cantidad en la aplicacion.
     $des = @{}
-    $nuevoDes = { param($sk, $nm) return @{ sku = $sk; nombre = $nm; axis = 0.0; app = 0.0; solo = 0.0; falta = 0.0; impAxis = 0.0; impApp = 0.0 } }
+    $nuevoDes = { param($sk, $nm) return @{ sku = $sk; nombre = $nm; axis = 0.0; app = 0.0; solo = 0.0; falta = 0.0; impAxis = 0.0; impApp = 0.0; vAx = (New-Object System.Collections.ArrayList); vApp = (New-Object System.Collections.ArrayList) } }
     foreach ($tk in $tickets) {
         $axisTotal = $axisTotal + [double]$tk.total
         $lineasDet = New-Object System.Collections.ArrayList
@@ -1674,6 +1674,7 @@ function Calcular-CierreDia([int]$dias) {
             $des[$sk].axis = [double]$des[$sk].axis + [double]$ln.qty
             $des[$sk].impAxis = [double]$des[$sk].impAxis + ([double]$ln.qty * [double]$ln.precio)
             if (-not $tk.usado) { $des[$sk].solo = [double]$des[$sk].solo + [double]$ln.qty }
+            if ($des[$sk].vAx.Count -lt 30) { [void]$des[$sk].vAx.Add([pscustomobject]@{ acct = [string]$tk.acct; hora = $tk.fecha.ToString("yyyy-MM-dd HH:mm"); cantidad = [math]::Round([double]$ln.qty, 4); soloAxis = [bool](-not $tk.usado) }) }
             [void]$lineasDet.Add([pscustomobject]@{ sku = $sk; nombre = $nmL; cantidad = [math]::Round([double]$ln.qty, 4); precio = [math]::Round([double]$ln.precio, 2) })
         }
         if (-not $tk.usado) {
@@ -1684,7 +1685,8 @@ function Calcular-CierreDia([int]$dias) {
             if ($tk.firma -and $porFirma.ContainsKey($tk.firma)) {
                 foreach ($otro in $porFirma[$tk.firma]) {
                     if ([string]$otro.acct -eq [string]$tk.acct) { continue }
-                    if ([math]::Abs(($otro.fecha - $tk.fecha).TotalMinutes) -le 30) { $dobleDe = [string]$otro.acct; break }
+                    $difMin = ($tk.fecha - $otro.fecha).TotalMinutes
+                    if (($difMin -ge 0) -and ($difMin -le 30) -and (($difMin -gt 0) -or ([string]$otro.acct -lt [string]$tk.acct))) { $dobleDe = [string]$otro.acct; break }
                 }
             }
             if ($dobleDe) { $dobleN = $dobleN + 1; $dobleTotal = $dobleTotal + [double]$tk.total }
@@ -1693,7 +1695,9 @@ function Calcular-CierreDia([int]$dias) {
     }
     $faltanTotal = 0.0
     $faltanFilas = New-Object System.Collections.ArrayList
+    $faltanIds = @{}
     foreach ($o in $faltan) {
+        $faltanIds[[string]$o.id] = $true
         $faltanTotal = $faltanTotal + [double]$o.monto
         $lineasP = New-Object System.Collections.ArrayList
         foreach ($itF in @($o.items)) {
@@ -1718,6 +1722,7 @@ function Calcular-CierreDia([int]$dias) {
             $pA = 0.0; try { $pA = [double]$itA.precio } catch { $pA = 0.0 }
             if (-not $des.ContainsKey($sk)) { $nmA = [string]$itA.nombre; $des[$sk] = & $nuevoDes $sk $nmA }
             $des[$sk].app = [double]$des[$sk].app + $cA
+            if ($des[$sk].vApp.Count -lt 30) { [void]$des[$sk].vApp.Add([pscustomobject]@{ id = [string]$o.id; vendedor = [string]$o.vendedor; hora = $o.h.ToString("yyyy-MM-dd HH:mm"); cantidad = [math]::Round($cA, 4); sinAxis = [bool]$faltanIds.ContainsKey([string]$o.id) }) }
             $des[$sk].impApp = [double]$des[$sk].impApp + ($cA * $pA)
         }
     }
@@ -1727,9 +1732,9 @@ function Calcular-CierreDia([int]$dias) {
         $d = $des[$kd]
         $dif = [math]::Round([double]$d.axis - [double]$d.app, 4)
         if ([math]::Abs($dif) -gt 0.0001) { $conDif = $conDif + 1 }
-        [void]$filasDes.Add([pscustomobject]@{ sku = [string]$d.sku; nombre = [string]$d.nombre; axis = [math]::Round([double]$d.axis, 4); app = [math]::Round([double]$d.app, 4); dif = $dif; soloAxis = [math]::Round([double]$d.solo, 4); sinAxis = [math]::Round([double]$d.falta, 4); impAxis = [math]::Round([double]$d.impAxis, 2); impApp = [math]::Round([double]$d.impApp, 2) })
+        [void]$filasDes.Add([pscustomobject]@{ sku = [string]$d.sku; nombre = [string]$d.nombre; axis = [math]::Round([double]$d.axis, 4); app = [math]::Round([double]$d.app, 4); dif = $dif; soloAxis = [math]::Round([double]$d.solo, 4); sinAxis = [math]::Round([double]$d.falta, 4); impAxis = [math]::Round([double]$d.impAxis, 2); impApp = [math]::Round([double]$d.impApp, 2); ventasAxis = @($d.vAx); pedidosApp = @($d.vApp) })
     }
-    $filasDesOrd = @($filasDes | Sort-Object @{ Expression = { [math]::Abs([double]$_.dif) }; Descending = $true }, @{ Expression = { [string]$_.nombre }; Descending = $false } | Select-Object -First 600)
+    $filasDesOrd = @($filasDes | Sort-Object @{ Expression = { [math]::Abs([double]$_.dif) }; Descending = $true }, @{ Expression = { [string]$_.nombre }; Descending = $false } | Select-Object -First 1500)
 
     $soloTop = @($soloFilas | Sort-Object hora | Select-Object -First 400)
     $faltanTop = @($faltanFilas | Sort-Object hora | Select-Object -First 400)
@@ -21739,29 +21744,45 @@ $htmlMetricas = @'
           fila('Pasado por la aplicacion (pedidos cobrados)', c.app.pedidos, dinero(c.app.total)) +
           fila('Cuadran (la misma venta en los dos)', c.cuadran.n, dinero(c.cuadran.axis), 'en la app: ' + dinero(c.cuadran.app)) +
           fila('SOLO en AxisPOS (no paso por la aplicacion)', c.soloAxis.n, dinero(c.soloAxis.total), '', true) +
-          ((c.dobles && c.dobles.n > 0) ? fila('Posibles ventas pasadas DOS veces en AxisPOS', c.dobles.n, dinero(c.dobles.total), 'ver abajo', true) : '') +
+          ((c.dobles && c.dobles.n > 0) ? fila('Repetidas en AxisPOS (pasadas dos veces)', c.dobles.n, dinero(c.dobles.total), 'lo que sobra', true) : '') +
           fila('Dicen cobrado en la app pero NO aparecen en AxisPOS', c.sinVenta.n, dinero(c.sinVenta.total), 'segun la app') +
           fila('Parecidas (mismos productos, otra cantidad)', c.parecidas.n, dinero(c.parecidas.axis), 'en la app: ' + dinero(c.parecidas.app)) +
           '</table>';
-        let h = '';
-        const lineasHtml = function (ls) {
-          return (ls || []).map(function (l) {
-            return escHtml(String(l.cantidad)) + ' x ' + escHtml(l.nombre || l.sku) + ' (' + dinero(l.precio) + ')';
-          }).join('<br>');
+        let h = '<style>details[open]>summary .tt-res{display:none}</style>';
+        const fn = function (n) { return String(Math.round(Number(n) * 100) / 100); };
+        const mapaDes = {};
+        ((c.desglose && c.desglose.filas) || []).forEach(function (r) { mapaDes[r.sku] = r; });
+        const summ = 'cursor:pointer;list-style:revert;';
+        // Tabla de una venta/pedido: cada producto con su cantidad y como va ese producto en AxisPOS contra la aplicacion.
+        const tablaLineas = function (ls) {
+          let tot = 0;
+          const filas = (ls || []).map(function (l) {
+            const sub = Number(l.cantidad) * Number(l.precio); tot += sub;
+            const d = mapaDes[l.sku];
+            let cmp = '';
+            if (d) {
+              const hay = Math.abs(d.dif) > 0.0001;
+              cmp = '<span style="' + (hay ? 'color:#fbbf24;font-weight:700;' : 'color:#86efac;') + '">AxisPOS ' + fn(d.axis) + ' &middot; App ' + fn(d.app) + (hay ? ' &middot; ' + (d.dif > 0 ? '+' : '') + fn(d.dif) : ' &#10003;') + '</span>';
+            }
+            return '<tr><td>' + escHtml(l.nombre || l.sku) + '<br><span style="color:#64748b;font-size:11px;">' + escHtml(l.sku) + '</span></td><td>' + fn(l.cantidad) + '</td><td>' + dinero(l.precio) + '</td><td>' + dinero(sub) + '</td><td style="font-size:12px;">' + cmp + '</td></tr>';
+          }).join('');
+          return '<table class="cuadre" style="margin-top:6px;"><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th>Importe</th><th>En el periodo</th></tr>' + filas +
+            '<tr><td colspan="3" style="text-align:right;"><b>Total</b></td><td colspan="2"><b>' + dinero(tot) + '</b></td></tr></table>';
         };
-        if (c.dobles && c.dobles.n > 0) {
-          h += '<div style="margin-top:12px;font-size:13px;color:#fbbf24;"><b>&#9888; ' + c.dobles.n + ' venta(s) de AxisPOS parecen pasadas DOS veces (' + dinero(c.dobles.total) + '): mismos productos y cantidades en menos de 30 min. Estan marcadas abajo.</b></div>';
-        }
+        const resumenLineas = function (ls) {
+          const n = (ls || []).length;
+          return n + ' producto' + (n === 1 ? '' : 's') + ': ' + (ls || []).slice(0, 2).map(function (l) { return escHtml(fn(l.cantidad) + ' x ' + (l.nombre || l.sku)); }).join(', ') + (n > 2 ? '...' : '');
+        };
         if (c.soloAxis.lista.length) {
-          h += '<div style="margin-top:12px;font-size:13px;"><b>Ventas que se pasaron por AxisPOS y NO por la aplicacion (' + c.soloAxis.n + ')</b></div>' + c.soloAxis.lista.map(function (v) {
-            const dob = v.posibleDobleDe ? '<div style="color:#fbbf24;font-weight:700;font-size:12px;">&#9888; posible doble: igual a la venta #' + escHtml(v.posibleDobleDe) + '</div>' : '';
-            return '<div class="fila" style="margin-top:6px;"><div style="flex:1;">venta #' + escHtml(v.acct) + ' &middot; ' + escHtml(v.hora) + ' &middot; <b>' + dinero(v.total) + '</b>' + dob + '<br><span style="color:#94a3b8;font-size:12px;">' + (lineasHtml(v.lineas) || escHtml(v.detalle)) + '</span></div></div>';
+          h += '<div style="margin-top:12px;font-size:13px;"><b>Solo en AxisPOS (' + c.soloAxis.n + ')</b></div>' + c.soloAxis.lista.map(function (v) {
+            const dob = v.posibleDobleDe ? '<div style="color:#fbbf24;font-weight:700;font-size:12px;">&#9888; repetida: igual a la venta #' + escHtml(v.posibleDobleDe) + '</div>' : '';
+            return '<details class="fila" style="display:block;margin-top:6px;"><summary style="' + summ + '">venta #' + escHtml(v.acct) + ' &middot; ' + escHtml(v.hora) + ' &middot; <b>' + dinero(v.total) + '</b>' + dob + '<div class="tt-res" style="color:#94a3b8;font-size:12px;">' + (resumenLineas(v.lineas) || escHtml(v.detalle)) + '</div></summary>' + tablaLineas(v.lineas) + '</details>';
           }).join('');
           if (c.soloAxis.n > c.soloAxis.lista.length) h += '<div class="vacio" style="padding:6px 0;">... y ' + (c.soloAxis.n - c.soloAxis.lista.length) + ' mas</div>';
         }
         if (c.sinVenta.lista.length) {
-          h += '<div style="margin-top:12px;font-size:13px;"><b>Pedidos cobrados que NO se pasaron por AxisPOS (' + c.sinVenta.n + ')</b></div>' + c.sinVenta.lista.map(function (p) {
-            return '<div class="fila" style="margin-top:6px;"><div style="flex:1;"><span class="mal">pedido #' + escHtml(p.id) + '</span> &middot; ' + escHtml(p.vendedor) + ' &middot; ' + escHtml(p.hora) + ' &middot; <b>' + dinero(p.total) + '</b><br><span style="color:#94a3b8;font-size:12px;">' + (lineasHtml(p.lineas) || escHtml(p.detalle)) + '</span></div></div>';
+          h += '<div style="margin-top:12px;font-size:13px;"><b>Solo en la aplicacion (' + c.sinVenta.n + ')</b></div>' + c.sinVenta.lista.map(function (p) {
+            return '<details class="fila" style="display:block;margin-top:6px;"><summary style="' + summ + '"><span class="mal">pedido #' + escHtml(p.id) + '</span> &middot; ' + escHtml(p.vendedor) + ' &middot; ' + escHtml(p.hora) + ' &middot; <b>' + dinero(p.total) + '</b><div class="tt-res" style="color:#94a3b8;font-size:12px;">' + (resumenLineas(p.lineas) || escHtml(p.detalle)) + '</div></summary>' + tablaLineas(p.lineas) + '</details>';
           }).join('');
           if (c.sinVenta.n > c.sinVenta.lista.length) h += '<div class="vacio" style="padding:6px 0;">... y ' + (c.sinVenta.n - c.sinVenta.lista.length) + ' mas</div>';
         }
@@ -21771,20 +21792,27 @@ $htmlMetricas = @'
           }).join('');
         }
         if (c.desglose && c.desglose.filas && c.desglose.filas.length) {
-          const fn = function (n) { return String(Math.round(Number(n) * 100) / 100); };
-          h += '<details style="margin-top:14px;"' + (c.desglose.conDiferencia > 0 ? ' open' : '') + '><summary style="cursor:pointer;font-size:13px;"><b>Desglose de mercancia: AxisPOS contra la aplicacion</b> &middot; ' + c.desglose.productos + ' productos, ' +
+          h += '<details style="margin-top:14px;"' + (c.desglose.conDiferencia > 0 ? ' open' : '') + '><summary style="' + summ + 'font-size:13px;"><b>Desglose de mercancia: AxisPOS contra la aplicacion</b> &middot; ' + c.desglose.productos + ' productos, ' +
             (c.desglose.conDiferencia > 0 ? '<span style="color:#fbbf24;">' + c.desglose.conDiferencia + ' con diferencia</span>' : '<span class="bien">sin diferencias</span>') + '</summary>' +
-            '<table class="cuadre" style="margin-top:8px;"><tr><th>Producto</th><th>AxisPOS</th><th>App</th><th>Dif.</th><th>Detalle</th></tr>' +
             c.desglose.filas.map(function (r) {
               const hay = Math.abs(r.dif) > 0.0001;
               let nota = '';
-              if (hay && r.dif > 0) nota = 'AxisPOS de mas' + (r.soloAxis > 0 ? ' (' + fn(r.soloAxis) + ' vendidos solo en AxisPOS)' : '');
-              if (hay && r.dif < 0) nota = 'Falta en AxisPOS' + (r.sinAxis > 0 ? ' (' + fn(r.sinAxis) + ' en pedidos sin venta)' : '');
-              return '<tr' + (hay ? ' style="color:#fbbf24;font-weight:600;"' : '') + '><td>' + escHtml(r.nombre) + '<br><span style="color:#64748b;font-size:11px;">' + escHtml(r.sku) + '</span></td><td>' + fn(r.axis) + '</td><td>' + fn(r.app) + '</td><td>' + (r.dif > 0 ? '+' : '') + fn(r.dif) + '</td><td style="font-size:12px;">' + nota + '</td></tr>';
-            }).join('') + '</table></details>';
+              if (hay && r.dif > 0) nota = 'AxisPOS de mas';
+              if (hay && r.dif < 0) nota = 'falta en AxisPOS';
+              const vax = (r.ventasAxis || []).map(function (v) {
+                return '<tr><td>venta #' + escHtml(v.acct) + '</td><td>' + escHtml(v.hora) + '</td><td>' + fn(v.cantidad) + '</td><td>' + (v.soloAxis ? '<span class="mal">solo en AxisPOS</span>' : 'tambien en la app') + '</td></tr>';
+              }).join('');
+              const vap = (r.pedidosApp || []).map(function (v) {
+                return '<tr><td>pedido #' + escHtml(v.id) + ' (' + escHtml(v.vendedor) + ')</td><td>' + escHtml(v.hora) + '</td><td>' + fn(v.cantidad) + '</td><td>' + (v.sinAxis ? '<span class="mal">no esta en AxisPOS</span>' : 'tambien en AxisPOS') + '</td></tr>';
+              }).join('');
+              return '<details class="fila" style="display:block;margin-top:5px;' + (hay ? 'border-left:3px solid #fbbf24;' : '') + '"><summary style="' + summ + '">' + escHtml(r.nombre) + ' <span style="color:#64748b;font-size:11px;">' + escHtml(r.sku) + '</span><br>' +
+                '<span style="font-size:12px;">AxisPOS <b>' + fn(r.axis) + '</b> (' + dinero(r.impAxis) + ') &middot; App <b>' + fn(r.app) + '</b> (' + dinero(r.impApp) + ') &middot; ' +
+                (hay ? '<b style="color:#fbbf24;">' + nota + ': ' + (r.dif > 0 ? '+' : '') + fn(r.dif) + '</b>' : '<span class="bien">cuadra</span>') + '</span></summary>' +
+                '<table class="cuadre" style="margin-top:6px;"><tr><th>Donde</th><th>Hora</th><th>Cant.</th><th>Estado</th></tr>' + (vax || '<tr><td colspan="4" style="color:#94a3b8;">Sin ventas de AxisPOS con este producto.</td></tr>') + vap + '</table></details>';
+            }).join('') + '</details>';
         }
         listas.innerHTML = h;
-        document.getElementById('cierreNota').textContent = 'Se lee directo de AxisPOS desde ' + c.desde + (c.dias < rangoActual ? ' (maximo 2 dias: el servidor solo guarda hoy y ayer)' : '') + '. Un pedido cuadra con una venta cuando tienen exactamente los mismos productos y cantidades y la venta esta entre 90 min antes y 12 h despues del pedido. Calculado ' + c.generado + '.';
+        document.getElementById('cierreNota').textContent = 'Se lee directo de AxisPOS desde ' + c.desde + (c.dias < rangoActual ? ' (maximo 2 dias: el servidor solo guarda hoy y ayer)' : '') + '. Cuadra = mismos productos y cantidades, la venta entre 90 min antes y 12 h despues del pedido. Toca una venta, pedido o producto para ver el detalle. Calculado ' + c.generado + '.';
       } catch (e) { panel.style.display = 'none'; }
     }
     async function cargarCuadre() {
@@ -24029,11 +24057,11 @@ while ($listener.IsListening) {
                     $enCacheCi = $null
                     if ($global:cierreCache.ContainsKey($claveCi)) { $enCacheCi = $global:cierreCache[$claveCi] }
                     if (($null -ne $enCacheCi) -and (([string]$request.QueryString["fresco"]) -ne "1") -and (($ahoraCi - $enCacheCi.hora).TotalSeconds -lt 60)) {
-                        Enviar-Json $context $enCacheCi.resp
+                        Enviar-Json $context $enCacheCi.resp 200 8
                     } else {
                         $respCi = Calcular-CierreDia $diasCi
                         $global:cierreCache[$claveCi] = @{ hora = $ahoraCi; resp = $respCi }
-                        Enviar-Json $context $respCi
+                        Enviar-Json $context $respCi 200 8
                     }
                 } catch {
                     Enviar-Json $context @{ ok = $false; error = [string]$_.Exception.Message }
