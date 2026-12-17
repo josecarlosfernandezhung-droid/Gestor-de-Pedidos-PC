@@ -1465,6 +1465,13 @@ function Obtener-PedidosCobradosDesde([datetime]$desde) {
         }
     }
     foreach ($p in @($global:pedidos)) { $todos.Add($p) }
+    # Pedidos del panel del catalogo ya entregados: cuentan como ventas (los ya borrados de la lista estan en historial\panel_entregados.json)
+    try {
+        foreach ($pv in @(Pedido-Panel-VentasArchivadas)) { if ($pv) { $todos.Add($pv) } }
+        foreach ($rp in @($global:gastosCuentas.registros)) {
+            if ($rp -and [string]$rp.tipo -eq "pedido" -and [string]$rp.estado -eq "ENTREGADO") { $todos.Add((Pedido-Panel-ComoVenta $rp)) }
+        }
+    } catch {}
 
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     return @($todos | Where-Object {
@@ -3909,6 +3916,7 @@ function Calcular-CuadreAxis([int]$dias) {
     $desde = (Get-Date).Date.AddDays(-($dias - 1))
     $inicio = Inicio-Seguimiento
     $porV = @{}
+    $acctPanel = @{}
     $problemas = New-Object System.Collections.ArrayList
     $espera = 30
     try { $espera = [int]$global:configAxis.cuadreEsperaMinutos } catch { $espera = 30 }
@@ -3937,6 +3945,7 @@ function Calcular-CuadreAxis([int]$dias) {
             if ($ev.acct) { $acct = [string]$ev.acct }
             if ($ev.total) { $axTotal = [double]$ev.total }
         }
+        if ($p.panel -and $est -eq "ok" -and $acct) { $acctPanel[$acct] = $true }
         switch ($est) {
             "ok"         { $e.ok++; $e.confirmado = [math]::Round($e.confirmado + $monto, 2) }
             "esperando"  { $e.esperando++ }
@@ -3953,6 +3962,7 @@ function Calcular-CuadreAxis([int]$dias) {
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     foreach ($s in $global:ventasAxisDia) {
         if ($s.pedidoId) { continue }
+        if ($acctPanel.ContainsKey([string]$s.acct)) { continue }
         $f = $null
         try { $f = [datetime]::ParseExact([string]$s.fecha, "yyyy-MM-dd HH:mm:ss", $inv) } catch { continue }
         if ($f -lt $desde) { continue }
@@ -4873,6 +4883,94 @@ function Pedido-Panel-Buscar([string]$ref) {
     foreach ($rx in @($global:gastosCuentas.registros)) { if ($rx -and [string]$rx.tipo -eq "pedido" -and [string]$rx.ref -eq $ref) { return $rx } }
     return $null
 }
+# ---- Ventas de los pedidos del panel: los ENTREGADOS cuentan como ventas del dia (metricas, cierre del dia y cuadre con AxisPOS) ----
+function Pedido-Panel-ArchivoVentas {
+    return (Join-Path (Join-Path $scriptDir "historial") "panel_entregados.json")
+}
+function Pedido-Panel-PonerEstado($r, [string]$est) {
+    # Cambia el estado y recuerda cuando se entrego (esa hora es la de la venta)
+    $antes = [string]$r.estado
+    Poner-Prop $r "estado" $est
+    if ($est -eq "ENTREGADO" -and $antes -ne "ENTREGADO") { Poner-Prop $r "entregadoHora" ((Get-Date).ToString("yyyy-MM-dd HH:mm:ss")) }
+    elseif ($est -ne "ENTREGADO" -and $antes -eq "ENTREGADO") { Poner-Prop $r "entregadoHora" "" }
+}
+function Pedido-Panel-ComoVenta($r) {
+    $its = New-Object System.Collections.ArrayList
+    $tot = 0.0
+    foreach ($it in @($r.items)) {
+        if (-not $it) { continue }
+        $cn = 1.0; try { $cn = [double]$it.cantidad } catch { $cn = 1 }; if ($cn -le 0) { $cn = 1 }
+        $pu = 0.0; try { $pu = [double]$it.precioCup } catch { $pu = 0 }
+        if ($pu -le 0) { try { $pu = [double]$it.precio } catch { $pu = 0 } }
+        $tot += $pu * $cn
+        [void]$its.Add([pscustomobject]@{ sku = ([string]$it.sku).Trim(); nombre = [string]$it.nombre; cantidad = $cn; precio = [math]::Round($pu, 2) })
+    }
+    $h = [string]$r.entregadoHora
+    if (-not $h) { $h = [string]$r.hora }
+    $pago = [string]$r.pago
+    $met = "Efectivo"
+    if ($pago -match "(?i)usd|dolar") { $met = "USD" } elseif ($pago -match "(?i)transfer") { $met = "Transferencia" } elseif ($pago -and $pago -notmatch "(?i)efectivo") { $met = "Otro" }
+    return [pscustomobject]@{
+        id = ("P" + [string]$r.ref); ref = [string]$r.ref; hora = $h; estado = "cobrado"; vendedor = "Catalogo"
+        metodoPago = $met; items = @($its); totalProductos = [math]::Round($tot, 2); totalCobrado = [math]::Round($tot, 2)
+        clienteNombre = [string]$r.cliente; panel = $true
+    }
+}
+function Pedido-Panel-VentasArchivadas {
+    $ruta = Pedido-Panel-ArchivoVentas
+    try {
+        if (Test-Path -LiteralPath $ruta) {
+            $raw = Get-Content -LiteralPath $ruta -Raw -Encoding UTF8
+            if ($raw -and $raw.Trim().Length -gt 0) { return @($raw | ConvertFrom-Json) }
+        }
+    } catch {}
+    return @()
+}
+function Pedido-Panel-Archivar($registros) {
+    # Guarda los pedidos entregados como ventas para siempre (aunque se borren de la lista). Devuelve cuantos agrego.
+    $ruta = Pedido-Panel-ArchivoVentas
+    $dir = Split-Path -Parent $ruta
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    $lista = New-Object System.Collections.ArrayList
+    $refs = @{}
+    $limite = (Get-Date).AddDays(-400)
+    foreach ($a in @(Pedido-Panel-VentasArchivadas)) {
+        if (-not $a) { continue }
+        $ha = $null; try { $ha = [datetime]::ParseExact([string]$a.hora, "yyyy-MM-dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture) } catch {}
+        if ($ha -and $ha -lt $limite) { continue }
+        [void]$lista.Add($a); $refs[[string]$a.ref] = $true
+    }
+    $nuevos = 0
+    foreach ($r in @($registros)) {
+        if (-not $r) { continue }
+        $rf = [string]$r.ref
+        if ($refs.ContainsKey($rf)) { continue }
+        [void]$lista.Add((Pedido-Panel-ComoVenta $r)); $refs[$rf] = $true; $nuevos++
+    }
+    if ($nuevos -gt 0) { Escribir-ArchivoConReintento -ruta $ruta -contenido (ConvertTo-Json -InputObject @($lista) -Depth 8) | Out-Null }
+    return $nuevos
+}
+function Pedido-Panel-RefArchivada([string]$ref) {
+    foreach ($a in @(Pedido-Panel-VentasArchivadas)) { if ($a -and [string]$a.ref -eq $ref) { return $true } }
+    return $false
+}
+function Pedido-Panel-Items($lista) {
+    $items = New-Object System.Collections.ArrayList
+    foreach ($it in @($lista)) {
+        if (-not $it) { continue }
+        $q = 1.0; try { $q = [double]$it.q } catch { $q = 1 }; if ($q -le 0) { $q = 1 }
+        $pr = 0.0; try { $pr = [double]$it.p } catch { $pr = 0 }
+        $pc = $pr; try { if ($null -ne $it.pc) { $pc = [double]$it.pc } } catch { $pc = $pr }
+        [void]$items.Add([pscustomobject]@{ sku = ([string]$it.s).Trim(); nombre = [string]$it.n; cantidad = $q; precio = [math]::Round($pr, 2); precioCup = [math]::Round($pc, 2) })
+    }
+    return @($items)
+}
+function Pedido-Panel-Firma($items) {
+    $partes = @()
+    foreach ($it in @($items)) { if ($it) { $partes += ([string]$it.sku + "|" + [string]$it.nombre + "|" + [string]$it.cantidad + "|" + [string]$it.precioCup) } }
+    return ($partes -join ";")
+}
+
 function Pedido-Panel-Recibir($cuerpo) {
     $cambios = $false
     foreach ($a in @($cuerpo.ack)) {
@@ -4887,7 +4985,17 @@ function Pedido-Panel-Recibir($cuerpo) {
         if ($est -notin @('NUEVO','CONFIRMADO','ENTREGADO','CANCELADO')) { continue }
         $r = Pedido-Panel-Buscar $ref
         if ($r) {
-            if ((-not [bool]$r.cambiadoPC) -and ([string]$r.estado -ne $est)) { $r.estado = $est; $cambios = $true }
+            if ((-not [bool]$r.cambiadoPC) -and ([string]$r.estado -ne $est) -and ([string]$r.estado -ne "ELIMINADO")) { Pedido-Panel-PonerEstado $r $est; $cambios = $true }
+            # Si el pedido se edito en el telefono (productos, cantidades, cliente, entrega, pago...), se actualiza aqui tambien
+            if ((@($pd.items).Count -gt 0) -and ([string]$r.estado -ne "ELIMINADO")) {
+                $itemsE = Pedido-Panel-Items $pd.items
+                if ((Pedido-Panel-Firma $itemsE) -ne (Pedido-Panel-Firma $r.items)) { Poner-Prop $r "items" @($itemsE); $cambios = $true }
+                $camposE = @{ cliente = [string]$pd.cliente; telefono = [string]$pd.tel; direccion = [string]$pd.dir; entrega = [string]$pd.entrega; pago = [string]$pd.pago; nota = [string]$pd.nota; moneda = [string]$pd.moneda; totalTxt = [string]$pd.total }
+                foreach ($kE in @($camposE.Keys)) {
+                    $vE = ([string]$camposE[$kE]).Trim()
+                    if (([string]$r.$kE) -ne $vE) { Poner-Prop $r $kE $vE; $cambios = $true }
+                }
+            }
             # Pedidos guardados antes de que se enviara el SKU: se completan con el SKU que manda el panel
             $sinSku = $false; foreach ($itR in @($r.items)) { if ($itR -and -not [string]$itR.sku) { $sinSku = $true } }
             $conSku = $false; foreach ($itN in @($pd.items)) { if ($itN -and [string]$itN.s) { $conSku = $true } }
@@ -4902,15 +5010,11 @@ function Pedido-Panel-Recibir($cuerpo) {
                 }
                 $r.items = @($itemsN); $cambios = $true
             }
+        } elseif (Pedido-Panel-RefArchivada $ref) {
+            # Ya se entrego, se borro de la lista y quedo guardado como venta: no se vuelve a crear
+            continue
         } else {
-            $items = New-Object System.Collections.ArrayList
-            foreach ($it in @($pd.items)) {
-                if (-not $it) { continue }
-                $q = 1.0; try { $q = [double]$it.q } catch { $q = 1 }; if ($q -le 0) { $q = 1 }
-                $pr = 0.0; try { $pr = [double]$it.p } catch { $pr = 0 }
-                $pc = $pr; try { if ($null -ne $it.pc) { $pc = [double]$it.pc } } catch { $pc = $pr }
-                [void]$items.Add([pscustomobject]@{ sku = ([string]$it.s).Trim(); nombre = [string]$it.n; cantidad = $q; precio = [math]::Round($pr, 2); precioCup = [math]::Round($pc, 2) })
-            }
+            $items = Pedido-Panel-Items $pd.items
             $hora = [string]$pd.hora; if (-not $hora) { $hora = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss") }
             $idG = [int]$global:gastosCuentas.siguienteId
             $global:gastosCuentas.siguienteId = $idG + 1
@@ -4921,6 +5025,7 @@ function Pedido-Panel-Recibir($cuerpo) {
                 moneda = ([string]$pd.moneda).Trim(); totalTxt = ([string]$pd.total).Trim()
                 items = @($items); monto = 0
             }
+            if ($est -eq "ENTREGADO") { Poner-Prop $nuevo "entregadoHora" $hora }
             [void]$global:gastosCuentas.registros.Add($nuevo)
             $cambios = $true
         }
@@ -4933,6 +5038,7 @@ function Pedido-Panel-Recibir($cuerpo) {
         $viejo = $false; try { $viejo = ([datetime]::ParseExact([string]$rg.hora, "yyyy-MM-dd HH:mm:ss", $null) -lt $limite) } catch {}
         if ([string]$rg.estado -eq "ELIMINADO" -or ($viejo -and [string]$rg.estado -ne "NUEVO")) { [void]$quitar.Add($rg) }
     }
+    if ($quitar.Count -gt 0) { try { [void](Pedido-Panel-Archivar @($quitar | Where-Object { [string]$_.estado -eq "ENTREGADO" })) } catch {} }
     foreach ($q in $quitar) { [void]$global:gastosCuentas.registros.Remove($q); $cambios = $true }
     if ($cambios) { Guardar-GastosCuentas }
     $estados = @{}
@@ -11952,6 +12058,7 @@ TT.iniciar('pc');
             '</div>' +
           '</div>' +
           '<div id="gcVistaPed" style="display:none;">' +
+            '<div style="margin-bottom:8px;"><button type="button" class="btn-toggle" style="padding:6px 10px;font-size:12px;background:#7f1d1d;color:#fecaca;" onclick="gcPedEntregados()">Eliminar todos los entregados</button></div>' +
             '<div id="gcListaPed"></div>' +
             '<div class="gc-msg" id="gcMsgPed"></div>' +
           '</div>' +
@@ -12315,6 +12422,18 @@ TT.iniciar('pc');
         if (!r.ok || !d || !d.ok) { msg.style.color = '#fca5a5'; msg.textContent = (d && d.error) || 'No se pudo completar.'; return; }
         msg.style.color = '#86efac'; msg.textContent = op === 'imprimir' ? 'Impreso.' : 'Listo.';
         if (op !== 'imprimir') gcCargarPed(false);
+      } catch (e) { msg.style.color = '#fca5a5'; msg.textContent = 'Error de red.'; }
+    }
+    async function gcPedEntregados() {
+      const msg = document.getElementById('gcMsgPed');
+      if (!confirm('¿Eliminar todos los pedidos entregados? Se quitan solo de esta lista de la PC (en el telefono se quedan) y sus productos y su dinero se siguen contando como ventas.')) return;
+      msg.style.color = '#94a3b8'; msg.textContent = 'Eliminando...';
+      try {
+        const r = await fetch('/api/gastos-cuentas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'clear_entregados' }) });
+        const d = await r.json().catch(function () { return null; });
+        if (!r.ok || !d || !d.ok) { msg.style.color = '#fca5a5'; msg.textContent = (d && d.error) || 'No se pudo completar.'; return; }
+        await gcCargarPed(false);
+        msg.style.color = '#86efac'; msg.textContent = d.n ? ('Se eliminaron ' + d.n + ' entregados.') : 'No hay pedidos entregados.';
       } catch (e) { msg.style.color = '#fca5a5'; msg.textContent = 'Error de red.'; }
     }
     async function gcCargarPed(soloContar) {
@@ -25346,6 +25465,25 @@ while ($listener.IsListening) {
                 Enviar-Json $context @{ ok = $false; error = "Operacion no valida." } 400
             }
 
+        } elseif ($method -eq "POST" -and $path -eq "/api/tienda/imprimir") {
+            # Imprime un pedido del panel del catalogo en la termica de esta PC (desde el boton Imprimir del telefono).
+            # Si el pedido ya esta en Cuentas y gastos > Pedidos usa el mismo recibo; si aun no, imprime el texto que manda el telefono.
+            try {
+                $dImp = Leer-CuerpoJson $request
+                $refImp = ""; $txtImp = ""
+                if ($dImp) { $refImp = ([string]$dImp.ref).Trim(); $txtImp = [string]$dImp.texto }
+                $regImp = $null
+                if ($refImp) { $regImp = Pedido-Panel-Buscar $refImp }
+                $okImp = $false
+                if ($regImp -and [string]$regImp.estado -ne "ELIMINADO") { $okImp = [bool](Imprimir-Texto (Generar-TextoPedidoPanel $regImp)) }
+                elseif ($txtImp.Trim().Length -gt 0) { $okImp = [bool](Imprimir-Texto $txtImp) }
+                else { Enviar-Json $context @{ ok = $false; error = "No llego el pedido a imprimir." } 400; $okImp = $null }
+                if ($okImp -eq $true) { Enviar-Json $context @{ ok = $true } 200 }
+                elseif ($null -ne $okImp) { Enviar-Json $context @{ ok = $false; error = "Windows no confirmo la impresion." } 500 }
+            } catch {
+                Enviar-Json $context @{ ok = $false; error = [string]$_.Exception.Message } 500
+            }
+
         } elseif ($method -eq "POST" -and $path -eq "/api/tienda/pedidos") {
             # Pedidos del panel del catalogo (misma WiFi): quedan en Cuentas y gastos > Pedidos. Devuelve lo que la PC confirmo, cancelo o elimino.
             try {
@@ -25486,7 +25624,8 @@ while ($listener.IsListening) {
                     if (-not $regG) { Enviar-Json $context @{ ok = $false; error = "No existe ese pedido." } 404 }
                     elseif ($nuevoEst -notin @('NUEVO','CONFIRMADO','ENTREGADO','CANCELADO','ELIMINADO')) { Enviar-Json $context @{ ok = $false; error = "Estado no valido." } 400 }
                     else {
-                        $regG.estado = $nuevoEst
+                        if ($nuevoEst -eq "ELIMINADO" -and [string]$regG.estado -eq "ENTREGADO") { [void](Pedido-Panel-Archivar @($regG)) }
+                        Pedido-Panel-PonerEstado $regG $nuevoEst
                         $regG.cambiadoPC = $true
                         Guardar-GastosCuentas
                         Enviar-Json $context @{ ok = $true }
@@ -25504,6 +25643,15 @@ while ($listener.IsListening) {
                             else { Enviar-Json $context @{ ok = $false; error = "Windows no confirmo la impresion." } 500 }
                         } catch { Enviar-Json $context @{ ok = $false; error = "$($_.Exception.Message)" } 500 }
                     }
+                } elseif ($opG -eq "clear_entregados") {
+                    # Quita de esta lista todos los pedidos entregados (NO se avisa al panel: en el movil se quedan). Sus productos y su dinero se quedan como ventas.
+                    $entrG = @($global:gastosCuentas.registros | Where-Object { [string]$_.tipo -eq "pedido" -and [string]$_.estado -eq "ENTREGADO" })
+                    if ($entrG.Count -gt 0) {
+                        [void](Pedido-Panel-Archivar $entrG)
+                        foreach ($eg in $entrG) { Pedido-Panel-PonerEstado $eg "ELIMINADO"; $eg.cambiadoPC = $false }
+                        Guardar-GastosCuentas
+                    }
+                    Enviar-Json $context @{ ok = $true; n = $entrG.Count }
                 } elseif ($opG -eq "del" -or $opG -eq "clear_gastos" -or $opG -eq "clear_fiados" -or $opG -eq "clear_all") {
                     # Borrar uno o vaciar historial: requiere clave de administrador (la del modo POS)
                     if ([string]::IsNullOrEmpty($global:posClaveHash)) {
