@@ -1475,8 +1475,9 @@ function Obtener-PedidosCobradosDesde([datetime]$desde) {
 
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     return @($todos | Where-Object {
-        $_.estado -eq "cobrado" -and $_.hora -and
-        ([datetime]::ParseExact([string]$_.hora, "yyyy-MM-dd HH:mm:ss", $inv)) -ge $desde
+        $okF = $false
+        try { $okF = ($_.estado -eq "cobrado") -and $_.hora -and (([datetime]::ParseExact([string]$_.hora, "yyyy-MM-dd HH:mm:ss", $inv)) -ge $desde) } catch { $okF = $false }
+        $okF
     })
 }
 
@@ -2907,6 +2908,7 @@ function Cerrar-PedidoConVentaAxis($grupo) {
 }
 
 function Revisar-VentasAxis {
+    try { Procesar-ColaGarantia } catch {}
     if (-not $global:configAxis.activo) { return }
     if (-not [bool]$global:configAxis.cerrarPedidosAuto) { return }
     $espera = [int]$global:configAxis.ventasCadaSegundos
@@ -5418,16 +5420,21 @@ function Escribir-ImagenRaster($ms, $img) {
         $data = $nuevo
         $bpr = $bprPapel
     }
-    $centrar = [byte[]]@(27, 97, 1)
-    $ms.Write($centrar, 0, 3)
+    if ($data.Length -lt ($bpr * $h)) {
+        $h = [int][math]::Floor($data.Length / $bpr)
+        if ($h -lt 1) { throw "imagen vacia o corrupta" }
+    }
+    $tmp = New-Object System.IO.MemoryStream
+    $tmp.Write([byte[]]@(27, 97, 1), 0, 3)
     for ($y = 0; $y -lt $h; $y += 64) {
         $n = [math]::Min(64, $h - $y)
         $cab = [byte[]]@(29, 118, 48, 0, ($bpr % 256), [int][math]::Floor($bpr / 256), ($n % 256), [int][math]::Floor($n / 256))
-        $ms.Write($cab, 0, 8)
-        $ms.Write($data, $y * $bpr, $n * $bpr)
+        $tmp.Write($cab, 0, 8)
+        $tmp.Write($data, $y * $bpr, $n * $bpr)
     }
-    $izq = [byte[]]@(27, 97, 0)
-    $ms.Write($izq, 0, 3)
+    $tmp.Write([byte[]]@(27, 97, 0), 0, 3)
+    $bt = $tmp.ToArray()
+    $ms.Write($bt, 0, $bt.Length)
 }
 
 # Convierte el texto del comprobante en bytes para la impresora, cambiando las marcas
@@ -6081,7 +6088,13 @@ function Linea-LR([string]$izq, [string]$der, [int]$ancho) {
 }
 
 # Parte un texto largo en varias lineas de maximo $ancho columnas (por palabras)
+function Texto-Seguro([string]$s) {
+    if (-not $s) { return "" }
+    return ([regex]::Replace($s, '[^\x20-\x7E\xA0-\uFFFF]', ' '))
+}
+
 function Partir-Texto([string]$texto, [int]$ancho) {
+    $texto = Texto-Seguro $texto
     $lineas = @()
     $actual = ""
     foreach ($palabra in ($texto -split '\s+')) {
@@ -7644,6 +7657,8 @@ function Cargar-GarantiaCfg {
                 $nG = 0; try { $nG = [int]$dG.dias } catch { $nG = 0 }
                 if ($nG -ge 1 -and $nG -le 3650) { $global:garantiaDias = $nG }
                 try { if ($null -ne $dG.auto) { $global:garantiaAuto = [bool]$dG.auto } } catch {}
+                try { if ($null -ne $dG.ahorro) { $global:garantiaAhorro = [bool]$dG.ahorro } } catch {}
+                try { if ($null -ne $dG.retraso) { $rG = [int]$dG.retraso; if ($rG -ge 0 -and $rG -le 120) { $global:garantiaRetraso = $rG } } } catch {}
                 try { if ($dG.condiciones -and ([string]$dG.condiciones).Trim()) { $global:garantiaCondiciones = [string]$dG.condiciones } } catch {}
                 try { $global:garantiaSkus = @($dG.skus | Where-Object { $_ -and $_.sku } | ForEach-Object { [pscustomobject]@{ sku = [string]$_.sku; nombre = [string]$_.nombre } }) } catch { $global:garantiaSkus = @() }
             }
@@ -7651,7 +7666,7 @@ function Cargar-GarantiaCfg {
     } catch {}
 }
 function Guardar-GarantiaCfg {
-    try { Escribir-ArchivoConReintento -ruta $garantiaCfgPath -contenido (@{ dias = [int]$global:garantiaDias; skus = @($global:garantiaSkus); auto = [bool]$global:garantiaAuto; condiciones = [string]$global:garantiaCondiciones } | ConvertTo-Json -Depth 4) | Out-Null } catch {}
+    try { Escribir-ArchivoConReintento -ruta $garantiaCfgPath -contenido (@{ dias = [int]$global:garantiaDias; skus = @($global:garantiaSkus); auto = [bool]$global:garantiaAuto; ahorro = [bool]$global:garantiaAhorro; retraso = [int]$global:garantiaRetraso; condiciones = [string]$global:garantiaCondiciones } | ConvertTo-Json -Depth 4) | Out-Null } catch {}
 }
 # Productos que llevan la garantia impresa automaticamente en el comprobante (una vez cobrado el pedido).
 $global:garantiaSkus = @()
@@ -7685,6 +7700,11 @@ function Lineas-Garantia($p) {
 # al cerrarse una venta en AxisPOS que lleve productos con garantia ("Series y garantia").
 # ---------------------------------------------------------------------------
 $global:garantiaAuto = $true
+# ahorro = $true: el comprobante se dibuja con contornos (sin bloques negros macizos) para no sobrecargar la termica / fuente de la caja.
+$global:garantiaAhorro = $true
+# segundos que espera tras cerrarse la venta, para no chocar con el ticket que imprime AxisPOS en la misma impresora.
+$global:garantiaRetraso = 3
+$global:garantiaCola = New-Object System.Collections.ArrayList
 $global:garantiaCondiciones = "Conserve este comprobante: lo necesita para cualquier reclamo. La garantia no cubre golpes, mal uso, humedad ni manipulacion por terceros."
 if (-not ([System.Management.Automation.PSTypeName]'GarantiaRaster').Type) {
     try {
@@ -7724,6 +7744,10 @@ function Dibujar-ComprobanteGarantia($d) {
     $M = [int](16 * $s)
     $negro = [System.Drawing.Brushes]::Black
     $blanco = [System.Drawing.Brushes]::White
+    $ahorro = [bool]$global:garantiaAhorro
+    $tb = if ($ahorro) { $negro } else { $blanco }
+    $cMarca = if ($ahorro) { [System.Drawing.Color]::Black } else { [System.Drawing.Color]::White }
+    $pContorno = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](4 * $s))
     $bmp = New-Object System.Drawing.Bitmap($W, 3000)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.Clear([System.Drawing.Color]::White)
@@ -7751,14 +7775,14 @@ function Dibujar-ComprobanteGarantia($d) {
     $nombre = ([string]$d.nombre).Trim().ToUpperInvariant(); if (-not $nombre) { $nombre = "MI NEGOCIO" }
     $hBanda = 84 * $s
     $ruta = & $caja $M $y $ancho $hBanda (14 * $s)
-    $g.FillPath($negro, $ruta)
+    if ($ahorro) { $g.DrawPath($pContorno, $ruta) } else { $g.FillPath($negro, $ruta) }
     $tam = 30.0
     $fN = & $fuente $tam $true
     while ($tam -gt 14 -and $g.MeasureString($nombre, $fN).Width -gt ($ancho - 24 * $s)) { $tam = $tam - 2; $fN.Dispose(); $fN = & $fuente $tam $true }
     $tel = ([string]$d.tel).Trim()
     $yNom = if ($tel) { $y + 8 * $s } else { $y + 22 * $s }
-    $g.DrawString($nombre, $fN, $blanco, (New-Object System.Drawing.RectangleF($M, $yNom, $ancho, (40 * $s))), $centro)
-    if ($tel) { $fT = & $fuente 15 $false; $g.DrawString("Tel. " + $tel, $fT, $blanco, (New-Object System.Drawing.RectangleF($M, ($y + 50 * $s), $ancho, (26 * $s))), $centro) }
+    $g.DrawString($nombre, $fN, $tb, (New-Object System.Drawing.RectangleF($M, $yNom, $ancho, (40 * $s))), $centro)
+    if ($tel) { $fT = & $fuente 15 $false; $g.DrawString("Tel. " + $tel, $fT, $tb, (New-Object System.Drawing.RectangleF($M, ($y + 50 * $s), $ancho, (26 * $s))), $centro) }
     $y = $y + $hBanda + 16 * $s
 
     # --- Titulo con lineas a los lados ---
@@ -7783,8 +7807,8 @@ function Dibujar-ComprobanteGarantia($d) {
     $esc.AddBezier([single]($cx + 30 * $s), [single]($top + 38 * $s), [single]($cx + 30 * $s), [single]($top + 60 * $s), [single]($cx + 10 * $s), [single]($top + 68 * $s), [single]($cx), [single]($top + 72 * $s))
     $esc.AddBezier([single]$cx, [single]($top + 72 * $s), [single]($cx - 10 * $s), [single]($top + 68 * $s), [single]($cx - 30 * $s), [single]($top + 60 * $s), [single]($cx - 30 * $s), [single]($top + 38 * $s))
     $esc.CloseFigure()
-    $g.FillPath($negro, $esc)
-    $pC = New-Object System.Drawing.Pen([System.Drawing.Color]::White, [single](6 * $s)); $pC.StartCap = [System.Drawing.Drawing2D.LineCap]::Round; $pC.EndCap = [System.Drawing.Drawing2D.LineCap]::Round; $pC.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    if ($ahorro) { $g.DrawPath($pContorno, $esc) } else { $g.FillPath($negro, $esc) }
+    $pC = New-Object System.Drawing.Pen($cMarca, [single](6 * $s)); $pC.StartCap = [System.Drawing.Drawing2D.LineCap]::Round; $pC.EndCap = [System.Drawing.Drawing2D.LineCap]::Round; $pC.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
     $g.DrawLines($pC, [System.Drawing.PointF[]]@((New-Object System.Drawing.PointF([single]($cx - 14 * $s), [single]($top + 30 * $s))), (New-Object System.Drawing.PointF([single]($cx - 3 * $s), [single]($top + 42 * $s))), (New-Object System.Drawing.PointF([single]($cx + 15 * $s), [single]($top + 20 * $s)))))
     $dias = [int]$d.dias
     $fD = & $fuente 46 $true
@@ -7798,9 +7822,9 @@ function Dibujar-ComprobanteGarantia($d) {
 
     # --- Pastilla negra con la fecha limite ---
     $hP = 40 * $s
-    $g.FillPath($negro, (& $caja $M $y $ancho $hP ($hP / 2)))
+    if ($ahorro) { $g.DrawPath($pContorno, (& $caja $M $y $ancho $hP ($hP / 2))) } else { $g.FillPath($negro, (& $caja $M $y $ancho $hP ($hP / 2))) }
     $fP = & $fuente 18 $true
-    $g.DrawString("V" + $A + "LIDA HASTA  " + ([datetime]$d.vence).ToString("dd/MM/yyyy"), $fP, $blanco, (New-Object System.Drawing.RectangleF($M, $y, $ancho, $hP)), $centro)
+    $g.DrawString("V" + $A + "LIDA HASTA  " + ([datetime]$d.vence).ToString("dd/MM/yyyy"), $fP, $tb, (New-Object System.Drawing.RectangleF($M, $y, $ancho, $hP)), $centro)
     $y = $y + $hP + 8 * $s
     $fI = & $fuente 14 $false
     $info = "Compra: " + ([datetime]$d.fecha).ToString("dd/MM/yyyy HH:mm") + "  " + $pto + "  Venta " + "N" + $nro + " " + [string]$d.venta
@@ -7817,14 +7841,14 @@ function Dibujar-ComprobanteGarantia($d) {
     $y = $y + 28 * $s
     $fIt = & $fuente 18 $true
     $pPunt = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](1.5 * $s)); $pPunt.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dot
-    $pOk = New-Object System.Drawing.Pen([System.Drawing.Color]::White, [single](3 * $s)); $pOk.StartCap = [System.Drawing.Drawing2D.LineCap]::Round; $pOk.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $pOk = New-Object System.Drawing.Pen($cMarca, [single](3 * $s)); $pOk.StartCap = [System.Drawing.Drawing2D.LineCap]::Round; $pOk.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
     $wNom = $ancho - 34 * $s - 46 * $s
     foreach ($it in @($d.items)) {
         $nm = ([string]$it.nombre).Trim(); if ($nm.Length -gt 90) { $nm = $nm.Substring(0, 90) }
         $hN = [double]$g.MeasureString($nm, $fIt, [int]$wNom).Height
         $hFila = [math]::Max($hN, 24 * $s)
         $cy = $y + $hFila / 2.0
-        $g.FillEllipse($negro, [single]($M + 2 * $s), [single]($cy - 11 * $s), [single](22 * $s), [single](22 * $s))
+        if ($ahorro) { $g.DrawEllipse($pContorno, [single]($M + 3 * $s), [single]($cy - 10 * $s), [single](20 * $s), [single](20 * $s)) } else { $g.FillEllipse($negro, [single]($M + 2 * $s), [single]($cy - 11 * $s), [single](22 * $s), [single](22 * $s)) }
         $g.DrawLines($pOk, [System.Drawing.PointF[]]@((New-Object System.Drawing.PointF([single]($M + 8 * $s), [single]($cy))), (New-Object System.Drawing.PointF([single]($M + 12 * $s), [single]($cy + 4 * $s))), (New-Object System.Drawing.PointF([single]($M + 19 * $s), [single]($cy - 5 * $s)))))
         $g.DrawString($nm, $fIt, $negro, (New-Object System.Drawing.RectangleF(($M + 34 * $s), $y, $wNom, $hFila)), $izq)
         $q = [double]$it.qty
@@ -7866,16 +7890,39 @@ function Imprimir-ComprobanteGarantia($d) {
     try {
         $bmp = Dibujar-ComprobanteGarantia $d
         $bits = [GarantiaRaster]::Bits($bmp, 150)
-        $img = [pscustomobject]@{ w = [int]$bmp.Width; h = [int]$bmp.Height; bits = [Convert]::ToBase64String($bits) }
-        $ms = New-Object System.IO.MemoryStream
-        $ini = [byte[]]@(27, 64); $ms.Write($ini, 0, 2)
-        Escribir-ImagenRaster $ms $img
-        $avance = [byte[]]@(10, 10, 10, 10, 10); $ms.Write($avance, 0, 5)
-        return [bool][RawPrinterHelper]::EnviarBytes($nombreImpresora, $ms.ToArray())
+        $w = [int]$bmp.Width; $h = [int]$bmp.Height; $bpr = [int]($w / 8)
+        # Se manda en tandas pequenas con una pausa, para no saturar la impresora integrada ni su fuente.
+        $tanda = 96
+        $ok = $true
+        for ($y0 = 0; $y0 -lt $h; $y0 += $tanda) {
+            $n = [math]::Min($tanda, $h - $y0)
+            $trozo = New-Object 'byte[]' ($bpr * $n)
+            [Array]::Copy($bits, $y0 * $bpr, $trozo, 0, $bpr * $n)
+            $img = [pscustomobject]@{ w = $w; h = $n; bits = [Convert]::ToBase64String($trozo) }
+            $ms = New-Object System.IO.MemoryStream
+            if ($y0 -eq 0) { $ini = [byte[]]@(27, 64); $ms.Write($ini, 0, 2) }
+            Escribir-ImagenRaster $ms $img
+            $ultima = (($y0 + $n) -ge $h)
+            if ($ultima) { $avance = [byte[]]@(10, 10, 10, 10, 10); $ms.Write($avance, 0, 5) }
+            if (-not [bool][RawPrinterHelper]::EnviarBytes($nombreImpresora, $ms.ToArray())) { $ok = $false; break }
+            if (-not $ultima) { Start-Sleep -Milliseconds 200 }
+        }
+        return $ok
     } catch {
         Write-Host "Aviso: no se pudo imprimir el comprobante de garantia ($_)."
         return $false
     } finally { if ($bmp) { $bmp.Dispose() } }
+}
+
+# Imprime (de a uno) los comprobantes que ya cumplieron su espera. Se llama desde el ciclo de AxisPOS.
+function Procesar-ColaGarantia {
+    if (-not $global:garantiaCola -or $global:garantiaCola.Count -eq 0) { return }
+    $it = $global:garantiaCola[0]
+    if ((Get-Date) -lt $it.due) { return }
+    $global:garantiaCola.RemoveAt(0)
+    $ok = $false
+    try { $ok = Imprimir-ComprobanteGarantia $it.d } catch { $ok = $false }
+    Write-Host ("[" + (Get-Date).ToString('HH:mm:ss') + "] Garantia: comprobante " + $(if ($ok) { "impreso" } else { "NO se pudo imprimir" }) + " (venta " + [string]$it.venta + ")")
 }
 
 # Se llama al cerrarse cada venta de AxisPOS. Imprime solo si hay productos con garantia y solo una vez por venta.
@@ -7910,8 +7957,8 @@ function Imprimir-GarantiaVentaAxis($grupo) {
     try { $f0 = [datetime]::ParseExact([string]$grupo[$grupo.Count - 1].fecha, "yyyy-MM-dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture) } catch {}
     $dias = [int]$global:garantiaDias
     $d = @{ nombre = [string]$global:reciboCfg.nombre; tel = [string]$global:reciboCfg.telefono; venta = [string]$grupo[0].acct; fecha = $f0; dias = $dias; vence = $f0.Date.AddDays($dias); items = @($items); cond = [string]$global:garantiaCondiciones }
-    $ok = Imprimir-ComprobanteGarantia $d
-    Write-Host ("[" + (Get-Date).ToString('HH:mm:ss') + "] Garantia: comprobante " + $(if ($ok) { "impreso" } else { "NO se pudo imprimir" }) + " (venta " + [string]$grupo[0].acct + ")")
+    [void]$global:garantiaCola.Add([pscustomobject]@{ due = (Get-Date).AddSeconds([int]$global:garantiaRetraso); d = $d; venta = [string]$grupo[0].acct })
+    Write-Host ("[" + (Get-Date).ToString('HH:mm:ss') + "] Garantia: comprobante en cola (venta " + [string]$grupo[0].acct + "), sale en " + [int]$global:garantiaRetraso + " s")
 }
 
 Cargar-GarantiaCfg
@@ -7919,7 +7966,7 @@ Cargar-GarantiaCfg
 function Series-DeTexto($texto) {
     $res = New-Object System.Collections.ArrayList
     foreach ($x in @(([string]$texto) -split '[,;\r\n\t ]+')) {
-        $s = ([string]$x).Trim().ToUpperInvariant()
+        $s = ([regex]::Replace(([string]$x), '[^\x21-\x7E]', '')).Trim().ToUpperInvariant()
         if ($s.Length -eq 0) { continue }
         if ($s.Length -gt 40) { $s = $s.Substring(0, 40) }
         if ($res -notcontains $s) { [void]$res.Add($s) }
@@ -11545,6 +11592,12 @@ TT.iniciar('pc');
       c.innerHTML = '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">' +
         '<input id="serQ" type="text" placeholder="Serie, producto, cliente, vendedor o folio" oninput="clearTimeout(serTimer); serTimer=setTimeout(serBuscar,250)" style="flex:1; min-width:200px; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:9px; font-size:14px;">' +
         '<label style="font-size:12px; color:var(--tt-94a3b8,#94a3b8);">Garantia (dias) <input id="serDias" type="number" min="1" max="3650" style="width:64px; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:6px; padding:5px;" onchange="serGuardarDias(this.value)"></label></div>' +
+        '<div style="' + PC_CAJA + '"><b style="color:var(--tt-ffffff,#fff);">Comprobante de garantia al cerrar la venta</b>' +
+        '<div style="display:flex; flex-direction:column; gap:6px; margin-top:6px; font-size:13px; color:var(--tt-e2e8f0,#e2e8f0);">' +
+        '<label><input id="serAuto" type="checkbox" onchange="serGuardarOpc()"> Imprimirlo solo cuando AxisPOS cierra la venta</label>' +
+        '<label>Esperar <input id="serRetraso" type="number" min="0" max="120" style="width:56px; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:6px; padding:4px;" onchange="serGuardarOpc()"> segundos despues del cierre (para no chocar con el ticket de AxisPOS)</label>' +
+        '<label><input id="serAhorro" type="checkbox" onchange="serGuardarOpc()"> Ahorrar tinta y energia (contornos en vez de negro macizo)</label>' +
+        '<span id="serOpcMsg" style="font-size:12px; color:var(--tt-94a3b8,#94a3b8);"></span></div></div>' +
         '<div style="' + PC_CAJA + '"><b style="color:var(--tt-ffffff,#fff);">Productos con garantia automatica en el comprobante</b>' +
         '<div style="font-size:12px; color:var(--tt-94a3b8,#94a3b8); margin:3px 0 6px;">Al cobrar un pedido (en el movil o en la PC), el comprobante saldra con la garantia de estos productos.</div>' +
         '<input id="serGQ" type="text" placeholder="Buscar producto o SKU para agregar" oninput="serGBuscar()" style="width:100%; box-sizing:border-box; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:8px; font-size:13px;">' +
@@ -11558,6 +11611,12 @@ TT.iniciar('pc');
     async function serGCargar() {
       const r = await pcApi('/api/series/buscar?q=%20');
       serGSkus = (r.d && r.d.garantiaSkus) || [];
+      try {
+        const ea = document.getElementById('serAuto'), er = document.getElementById('serRetraso'), eh = document.getElementById('serAhorro');
+        if (ea) ea.checked = !!(r.d && r.d.auto);
+        if (er) er.value = (r.d && r.d.retraso != null) ? r.d.retraso : 3;
+        if (eh) eh.checked = !!(r.d && r.d.ahorro);
+      } catch (e) {}
       serGPintar();
       if (!consultaLista.length) { try { await cargarConsulta(); } catch (e) {} }
     }
@@ -11594,6 +11653,12 @@ TT.iniciar('pc');
       serGGuardar();
     }
     function serGQuitar(i) { serGSkus.splice(i, 1); serGGuardar(); }
+    async function serGuardarOpc() {
+      const ea = document.getElementById('serAuto'), er = document.getElementById('serRetraso'), eh = document.getElementById('serAhorro'), m = document.getElementById('serOpcMsg');
+      const r = await pcApi('/api/series/config', { auto: !!(ea && ea.checked), retraso: Number(er ? er.value : 6), ahorro: !!(eh && eh.checked) });
+      if (!r.ok) { alert((r.d && r.d.error) || 'No se pudo guardar.'); return; }
+      if (m) { m.textContent = 'Guardado.'; setTimeout(function () { m.textContent = ''; }, 1500); }
+    }
     async function serGuardarDias(v) {
       const r = await pcApi('/api/series/config', { dias: Number(v) });
       if (!r.ok) alert(r.d.error || 'No se pudo guardar.'); else serBuscar();
@@ -26593,7 +26658,7 @@ while ($listener.IsListening) {
                 Enviar-Json $context @{ ok = $false; error = "Solo desde la PC." } 403
             } else {
                 $qSer = [string]$request.QueryString["q"]
-                Enviar-Json $context @{ ok = $true; dias = [int]$global:garantiaDias; garantiaSkus = @($global:garantiaSkus); items = @(Buscar-Series $qSer) } 200 4
+                Enviar-Json $context @{ ok = $true; dias = [int]$global:garantiaDias; garantiaSkus = @($global:garantiaSkus); auto = [bool]$global:garantiaAuto; retraso = [int]$global:garantiaRetraso; ahorro = [bool]$global:garantiaAhorro; items = @(Buscar-Series $qSer) } 200 4
             }
         } elseif ($method -eq "POST" -and $path -eq "/api/series/config") {
             $readerSc = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
@@ -26609,13 +26674,20 @@ while ($listener.IsListening) {
                 try { if ($null -ne $dSc.dias) { $hayDias = $true; $nSc = [int]$dSc.dias } } catch { $nSc = 0 }
                 $haySkus = $false
                 try { if ($dSc.PSObject.Properties.Name -contains 'skus') { $haySkus = $true } } catch {}
+                $hayRet = $false; $rSc = 0
+                try { if ($null -ne $dSc.retraso) { $hayRet = $true; $rSc = [int]$dSc.retraso } } catch { $hayRet = $false }
                 if ($hayDias -and ($nSc -lt 1 -or $nSc -gt 3650)) {
                     Enviar-Json $context @{ ok = $false; error = "Pon un numero de dias entre 1 y 3650." } 400
+                } elseif ($hayRet -and ($rSc -lt 0 -or $rSc -gt 120)) {
+                    Enviar-Json $context @{ ok = $false; error = "Pon una espera entre 0 y 120 segundos." } 400
                 } else {
                     if ($hayDias) { $global:garantiaDias = $nSc }
+                    if ($hayRet) { $global:garantiaRetraso = $rSc }
+                    try { if ($null -ne $dSc.auto) { $global:garantiaAuto = [bool]$dSc.auto } } catch {}
+                    try { if ($null -ne $dSc.ahorro) { $global:garantiaAhorro = [bool]$dSc.ahorro } } catch {}
                     if ($haySkus) { $global:garantiaSkus = @($dSc.skus | Where-Object { $_ -and $_.sku } | Select-Object -First 300 | ForEach-Object { [pscustomobject]@{ sku = [string]$_.sku; nombre = [string]$_.nombre } }) }
                     Guardar-GarantiaCfg
-                    Enviar-Json $context @{ ok = $true; dias = [int]$global:garantiaDias; garantiaSkus = @($global:garantiaSkus) } 200 4
+                    Enviar-Json $context @{ ok = $true; dias = [int]$global:garantiaDias; garantiaSkus = @($global:garantiaSkus); auto = [bool]$global:garantiaAuto; retraso = [int]$global:garantiaRetraso; ahorro = [bool]$global:garantiaAhorro } 200 4
                 }
             }
         } elseif ($method -eq "GET" -and $path -eq "/auditoria") {
