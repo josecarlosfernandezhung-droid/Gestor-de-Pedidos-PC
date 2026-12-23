@@ -4315,9 +4315,251 @@ function Admin-TokenValido($request) {
     }
     return $true
 }
+# ------------------------------------------------------------------
+# USUARIOS DE LA PC: login con usuario y contrasena, cada uno con su rol y sus permisos.
+#  - Contrasenas con PBKDF2 (sal propia por usuario). Nunca se guardan en claro.
+#  - Sesion de 8 horas de inactividad (token aleatorio; en el servidor solo se guarda su hash).
+#  - Mientras no exista ningun usuario, la PC funciona como antes y el panel ofrece crear el administrador.
+#  - La clave de administrador de siempre (PIN de vendedores) sigue sirviendo como llave de emergencia.
+# ------------------------------------------------------------------
+$usuariosPcPath = Join-Path $datosDir "usuarios_pc.json"
+$global:usuariosPc = @{}
+$global:sesionesPc = @{}
+$global:algHashPc = "sha256"
+try { $tAlg = New-Object System.Security.Cryptography.Rfc2898DeriveBytes("x", (New-Object byte[] 16), 1000, [System.Security.Cryptography.HashAlgorithmName]::SHA256); $tAlg.Dispose() } catch { $global:algHashPc = "sha1" }
+$global:catalogoPermisosPc = @(
+    @{ k = 'pc.pedidos';    t = 'Pedidos y cobros';           d = 'Ajustar, agregar, revisar y reportar pedidos; devoluciones.' },
+    @{ k = 'pc.caja';       t = 'Caja y cierre del dia';      d = 'Cuadre, cierre, gastos y cuentas, reportes y clave de la caja.' },
+    @{ k = 'pc.almacen';    t = 'Almacen y reposicion';       d = 'Que bajar del almacen, compras, proveedores, minimos y etiquetas.' },
+    @{ k = 'pc.catalogo';   t = 'Costos de reposicion';       d = 'Ver y cambiar los costos de los productos.' },
+    @{ k = 'pc.vendedores'; t = 'Vendedores, PIN y permisos'; d = 'PIN, roles y permisos de vendedores, mensajes y pedidos asignados.' },
+    @{ k = 'pc.config';     t = 'Configuracion del sistema';  d = 'Impresora, recibo, catalogo, respaldo, red, garantia y ajustes.' },
+    @{ k = 'pc.auditoria';  t = 'Auditoria';                  d = 'Ver quien hizo cada accion sensible.' },
+    @{ k = 'pc.usuarios';   t = 'Usuarios de la PC';          d = 'Crear usuarios y cambiar sus roles y permisos.' }
+)
+function Roles-Pc {
+    $todos = @($global:catalogoPermisosPc | ForEach-Object { $_.k })
+    return [ordered]@{
+        admin     = @{ nombre = 'Administrador'; permisos = $todos }
+        encargado = @{ nombre = 'Encargado';     permisos = @('pc.pedidos', 'pc.caja', 'pc.almacen', 'pc.catalogo', 'pc.vendedores', 'pc.auditoria') }
+        caja      = @{ nombre = 'Caja';          permisos = @('pc.pedidos', 'pc.caja') }
+        almacen   = @{ nombre = 'Almacen';       permisos = @('pc.almacen') }
+        contador  = @{ nombre = 'Contador';      permisos = @('pc.caja', 'pc.auditoria') }
+    }
+}
+function Nombre-PermisoPc([string]$k) {
+    foreach ($c in $global:catalogoPermisosPc) { if ($c.k -eq $k) { return [string]$c.t } }
+    return $k
+}
+function Guardar-UsuariosPc {
+    $lista = New-Object System.Collections.ArrayList
+    foreach ($k in @($global:usuariosPc.Keys)) { [void]$lista.Add([pscustomobject]$global:usuariosPc[$k]) }
+    Escribir-ArchivoConReintento -ruta $usuariosPcPath -contenido (ConvertTo-Json -InputObject ([pscustomobject]@{ usuarios = @($lista) }) -Depth 5) | Out-Null
+}
+function Cargar-UsuariosPc {
+    try {
+        if (Test-Path -LiteralPath $usuariosPcPath) {
+            $raw = Get-Content -LiteralPath $usuariosPcPath -Raw -Encoding UTF8
+            if ($raw -and $raw.Trim().Length -gt 0) {
+                $o = $raw | ConvertFrom-Json
+                foreach ($u in @($o.usuarios)) {
+                    if (-not $u -or -not $u.usuario) { continue }
+                    $perm = @{}
+                    try { foreach ($pp in $u.permisos.PSObject.Properties) { $perm[[string]$pp.Name] = [bool]$pp.Value } } catch {}
+                    $global:usuariosPc[([string]$u.usuario).Trim().ToLowerInvariant()] = @{
+                        usuario = ([string]$u.usuario).Trim(); nombre = [string]$u.nombre; rol = [string]$u.rol; permisos = $perm
+                        salt = [string]$u.salt; hash = [string]$u.hash; alg = [string]$u.alg; activo = [bool]$u.activo
+                        creado = [string]$u.creado; ultimoAcceso = [string]$u.ultimoAcceso
+                    }
+                }
+            }
+        }
+    } catch { Write-Host "Aviso: no se pudo leer usuarios_pc.json ($_)." }
+}
+Cargar-UsuariosPc
+function Hash-ClaveUsuario([string]$clavePlana, [byte[]]$sal, [string]$alg) {
+    if ($alg -eq "sha256") { $dk = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($clavePlana, $sal, 120000, [System.Security.Cryptography.HashAlgorithmName]::SHA256) }
+    else { $dk = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($clavePlana, $sal, 120000) }
+    try { return [Convert]::ToBase64String($dk.GetBytes(32)) } finally { $dk.Dispose() }
+}
+function Comparar-Textos([string]$a, [string]$b) {
+    if ($a.Length -ne $b.Length) { return $false }
+    $r = 0
+    for ($i = 0; $i -lt $a.Length; $i++) { $r = $r -bor ([int][char]$a[$i] -bxor [int][char]$b[$i]) }
+    return ($r -eq 0)
+}
+function Bytes-Aleatorios([int]$n) {
+    $b = New-Object byte[] $n
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($b) } finally { $rng.Dispose() }
+    return $b
+}
+function Usuario-PonerClave($u, [string]$clavePlana) {
+    $sal = Bytes-Aleatorios 16
+    $u.salt = [Convert]::ToBase64String($sal)
+    $u.alg = $global:algHashPc
+    $u.hash = Hash-ClaveUsuario $clavePlana $sal $global:algHashPc
+}
+function Usuario-ClaveCorrecta($u, [string]$clavePlana) {
+    try {
+        $sal = [Convert]::FromBase64String([string]$u.salt)
+        $h = Hash-ClaveUsuario $clavePlana $sal ([string]$u.alg)
+        return (Comparar-Textos $h ([string]$u.hash))
+    } catch { return $false }
+}
+function Usuario-Permisos($u) {
+    $res = @{}
+    foreach ($c in $global:catalogoPermisosPc) { $res[$c.k] = $false }
+    $roles = Roles-Pc
+    $rol = [string]$u.rol
+    if ($roles.Contains($rol)) { foreach ($k in $roles[$rol].permisos) { $res[$k] = $true } }
+    else { try { foreach ($k in @($u.permisos.Keys)) { if ($res.ContainsKey($k)) { $res[$k] = [bool]$u.permisos[$k] } } } catch {} }
+    return $res
+}
+function Sesion-Nueva([string]$claveUsuario, [string]$ip) {
+    $tok = (([BitConverter]::ToString((Bytes-Aleatorios 32))) -replace '-', '').ToLower()
+    $global:sesionesPc[(Pos-Hash $tok)] = @{ usuario = $claveUsuario; vence = (Get-Date).AddHours(8); ip = $ip }
+    return $tok
+}
+function Sesion-Info($s) {
+    $pl = @(); foreach ($k in @($s.permisos.Keys)) { if ($s.permisos[$k]) { $pl += $k } }
+    return @{ usuario = [string]$s.usuario; nombre = [string]$s.nombre; rol = [string]$s.rol; permisos = @($pl); legacy = [bool]$s.legacy; sinUsuarios = [bool]$s.sinUsuarios }
+}
+# Devuelve quien hace la peticion (usuario con sesion, llave de administrador, o la PC mientras no haya usuarios) o $null.
+function Sesion-Actual($request) {
+    $tok = ""
+    try { $tok = ([string]$request.Headers["X-Admin-Token"]).Trim() } catch { $tok = "" }
+    $todo = @{}
+    foreach ($c in $global:catalogoPermisosPc) { $todo[$c.k] = $true }
+    if ($tok) {
+        $h = Pos-Hash $tok
+        if ($global:sesionesPc.ContainsKey($h)) {
+            $s = $global:sesionesPc[$h]
+            if ($s.vence -lt (Get-Date)) { [void]$global:sesionesPc.Remove($h) }
+            else {
+                $u = $global:usuariosPc[[string]$s.usuario]
+                if ($u -and $u.activo) {
+                    $s.vence = (Get-Date).AddHours(8)
+                    return [pscustomobject]@{ clave = [string]$s.usuario; usuario = [string]$u.usuario; nombre = [string]$u.nombre; rol = [string]$u.rol; permisos = (Usuario-Permisos $u); legacy = $false; sinUsuarios = $false }
+                }
+                [void]$global:sesionesPc.Remove($h)
+            }
+        }
+        $admOk = $false
+        try { $admOk = [bool](Admin-TokenValido $request) } catch { $admOk = $false }
+        if ($admOk) { return [pscustomobject]@{ clave = ""; usuario = "Administrador"; nombre = "Administrador (clave)"; rol = "admin"; permisos = $todo; legacy = $true; sinUsuarios = $false } }
+    }
+    $loop = $false
+    try { $loop = [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address) } catch { $loop = $false }
+    if ($loop -and $global:usuariosPc.Count -eq 0) { return [pscustomobject]@{ clave = ""; usuario = "PC"; nombre = "PC (sin usuarios creados)"; rol = "admin"; permisos = $todo; legacy = $false; sinUsuarios = $true } }
+    return $null
+}
 function Es-PeticionPC($request) {
-    try { if ([System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address)) { return $true } } catch { return $false }
-    try { return (Admin-TokenValido $request) } catch { return $false }
+    try { return [bool](Sesion-Actual $request) } catch { return $false }
+}
+# Clave de administrador: guardada con sal (PBKDF2). Los hashes viejos (sin sal) se siguen aceptando y se actualizan solos al entrar.
+function Clave-Admin-Hash([string]$plana) {
+    $sal = Bytes-Aleatorios 16
+    return ("v2$" + [Convert]::ToBase64String($sal) + "$" + (Hash-ClaveUsuario $plana $sal $global:algHashPc))
+}
+function Clave-Admin-Coincide([string]$plana) {
+    $g = [string]$global:posClaveHash
+    if ([string]::IsNullOrEmpty($g) -or $null -eq $plana) { return $false }
+    if ($g.StartsWith("v2$")) {
+        $p = $g.Split([char]36)
+        if ($p.Count -ne 3) { return $false }
+        try { $sal = [Convert]::FromBase64String($p[1]) } catch { return $false }
+        return (Comparar-Textos (Hash-ClaveUsuario $plana $sal $global:algHashPc) $p[2])
+    }
+    $ok = (Comparar-Textos (Pos-Hash $plana) $g)
+    if ($ok) { try { $global:posClaveHash = (Clave-Admin-Hash $plana); Guardar-AdminTokens } catch {} }
+    return $ok
+}
+function Quedan-AdminsUsuarios($excepto, [bool]$simularDesactivado) {
+    # true si, tras el cambio, sigue habiendo al menos un usuario activo que pueda gestionar usuarios.
+    foreach ($k in @($global:usuariosPc.Keys)) {
+        $u = $global:usuariosPc[$k]
+        if (-not $u.activo) { continue }
+        if ($excepto -and $k -eq $excepto -and $simularDesactivado) { continue }
+        $p = Usuario-Permisos $u
+        if ($p['pc.usuarios']) { return $true }
+    }
+    return $false
+}
+# Que permiso de la PC exige cada ruta. $null = la ruta no es solo de la PC (la protege su propia logica).
+function Permiso-PC-De-Ruta([string]$m, [string]$p) {
+    if ($p -match '^/api/usuarios') { return 'pc.usuarios' }
+    if ($m -eq 'POST') {
+        if ($p -match '^/api/(config|recibo/config|recibo/prueba|colores|series/config|respaldo/config|respaldo/ahora|catalogo/recargar|fotos/importar|fotos/subir|tienda/info|tienda/imprimir|red/fijar|red/dhcp)$') { return 'pc.config' }
+        if ($p -match '^/api/instalacion/') { return 'pc.config' }
+        if ($p -eq '/api/dia/cerrar') { return 'pc.caja' }
+        if ($p -match '^/api/(gastos-cuentas|pos/clave)$') { return 'pc.caja' }
+        if ($p -match '^/api/pedidos/\d+/(ajustar|agregar|revisar|problema)$') { return 'pc.pedidos' }
+        if ($p -match '^/api/pedidos/asignados/\d+/editar$') { return 'pc.vendedores' }
+        if ($p -match '^/api/(devoluciones|pos/devolucion/decidir)$') { return 'pc.pedidos' }
+        if ($p -match '^/api/(reabastecer/imprimir|transferencia/imprimir|etiquetas/imprimir|etiquetas/raw|minimos|proveedores|minimos/axis(/cargar)?)$') { return 'pc.almacen' }
+        if ($p -match '^/api/costos(/axis)?$') { return 'pc.catalogo' }
+        if ($p -match '^/api/(permisos|roles|mensajes/enviar|sinonimos)$') { return 'pc.vendedores' }
+    } elseif ($m -eq 'GET') {
+        if ($p -match '^/api/(instalacion|instalacion/.*|respaldo)$') { return 'pc.config' }
+        if ($p -match '^/api/(cuadre|cierre|gastos-cuentas|reportes/estatico)$') { return 'pc.caja' }
+        if ($p -match '^/api/(reposicion|reposicion/almacenes|compras/sugerencias|proveedores|etiquetas/extra|minimos/axis|minimos/axis/columnas)$') { return 'pc.almacen' }
+        if ($p -eq '/api/costos') { return 'pc.catalogo' }
+        if ($p -match '^/api/(roles|permisos/todos|mensajes/pc|mensajes/historial)$') { return 'pc.vendedores' }
+        if ($p -match '^/api/(auditoria|auditoria/datos|tiempos)$') { return 'pc.auditoria' }
+    }
+    return $null
+}
+
+# ---- Ayudas de seguridad ----
+function Ruta-ExcelValida([string]$ruta) {
+    if ([string]::IsNullOrWhiteSpace($ruta)) { return $false }
+    try { $ext = [System.IO.Path]::GetExtension($ruta).ToLowerInvariant() } catch { return $false }
+    return (@('.xlsx', '.xlsm', '.xls', '.csv') -contains $ext)
+}
+# El pedido lo puede ver quien tenga sesion de la PC o el vendedor dueño del pedido.
+function Puede-VerPedido($request, $pedido) {
+    if (Es-PeticionPC $request) { return $true }
+    $vh = ""
+    try { $vh = [uri]::UnescapeDataString([string]$request.Headers["X-Vendedor"]).Trim().ToLowerInvariant() } catch { $vh = "" }
+    if (-not $vh) { return $false }
+    $dueno = ""
+    try { $dueno = ([string]$pedido.vendedor).Trim().ToLowerInvariant() } catch { $dueno = "" }
+    return ($vh -eq $dueno)
+}
+# Revisa cantidades y precios que manda el cliente (sin tocar la logica de descuentos).
+function Validar-ItemsPedidoServidor($data) {
+    $lista = @($data.items)
+    if ($lista.Count -gt 300) { return "El pedido tiene demasiadas lineas." }
+    foreach ($it in $lista) {
+        $c = 0.0
+        try { $c = [double]$it.cantidad } catch { return "Cantidad invalida." }
+        if ([double]::IsNaN($c) -or [double]::IsInfinity($c) -or $c -le 0 -or $c -gt 100000) { return "Cantidad invalida." }
+        if ([math]::Abs($c * 1000 - [math]::Round($c * 1000)) -gt 0.0001) { return "Cantidad invalida." }
+        if ($null -ne $it.precio -and "$($it.precio)" -ne "") {
+            $pr = 0.0
+            try { $pr = [double]$it.precio } catch { return "Precio invalido." }
+            if ([double]::IsNaN($pr) -or [double]::IsInfinity($pr) -or $pr -lt 0 -or $pr -gt 100000000) { return "Precio invalido." }
+        }
+    }
+    return ""
+}
+# Limite de intentos de PIN de vendedor (6 fallos -> 60 s).
+$global:pinFallos = @{}
+function Pin-Bloqueado([string]$clave) {
+    if (-not $global:pinFallos.ContainsKey($clave)) { return 0 }
+    $f = $global:pinFallos[$clave]
+    if ($f.n -ge 6) {
+        $resta = [int][math]::Ceiling(($f.hasta - (Get-Date)).TotalSeconds)
+        if ($resta -gt 0) { return $resta }
+        [void]$global:pinFallos.Remove($clave)
+    }
+    return 0
+}
+function Pin-Fallo([string]$clave) {
+    $n = 0
+    if ($global:pinFallos.ContainsKey($clave)) { $n = [int]$global:pinFallos[$clave].n }
+    $global:pinFallos[$clave] = @{ n = ($n + 1); hasta = (Get-Date).AddSeconds(60) }
 }
 # Cobrar un pedido pendiente desde la caja (PC) exige la clave de administrador (la misma de "PIN de vendedores"). Sin clave definida no se pide.
 function Estado-ClaveAdminCobro($request, $data) {
@@ -4330,7 +4572,7 @@ function Estado-ClaveAdminCobro($request, $data) {
     $esLoop = $false
     try { $esLoop = [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address) } catch {}
     if ((-not $esLoop) -and ((Pos-Bloqueado $ip) -gt 0)) { return "espera" }
-    if ((Pos-Hash $c) -eq $global:posClaveHash) {
+    if (Clave-Admin-Coincide $c) {
         try { if ($global:posIntentos.ContainsKey($ip)) { $global:posIntentos.Remove($ip) } } catch {}
         return "ok"
     }
@@ -4410,10 +4652,219 @@ window.fetch=function(input,init){
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',marcar);else marcar();
 })();</script>
 '@
+# Pantalla de login del Panel de la PC: usuario y contrasena, sesion, y oculta las opciones que el rol no puede usar.
+$global:loginPcJs = @'
+<script>(function(){
+if(window.__ttLogin)return;window.__ttLogin=1;
+var KEY='tt_admin_token',of=window.fetch,ov=null,ses=null,chip=null;
+function tok(){try{return localStorage.getItem(KEY)||''}catch(e){return ''}}
+function guardar(t){try{if(t)localStorage.setItem(KEY,t);else localStorage.removeItem(KEY)}catch(e){}}
+function propio(u){var s=(typeof u==='string')?u:((u&&u.url)||'');return (s.charAt(0)==='/'&&s.charAt(1)!=='/')||s.indexOf(location.origin)===0;}
+window.fetch=function(input,init){
+  if(!propio(input))return of.apply(this,arguments);
+  var self=this,t=tok(),i2=init||{};
+  if(t){var hd=new Headers(i2.headers||((typeof input!=='string'&&input.headers)?input.headers:undefined));if(!hd.has('X-Admin-Token'))hd.set('X-Admin-Token',t);i2=Object.assign({},i2,{headers:hd});}
+  return of.call(self,input,i2).then(function(r){
+    if(r.status===401){r.clone().json().then(function(j){if(j&&j.requiereLogin){guardar('');consultar();}}).catch(function(){});}
+    return r;
+  });
+};
+var CSS='#ttLg{position:fixed;inset:0;z-index:2147483640;display:flex;align-items:center;justify-content:center;padding:16px;font-family:Segoe UI,Roboto,Arial,sans-serif;background:radial-gradient(1200px 600px at 20% 10%,#1d4ed8 0%,transparent 55%),radial-gradient(900px 500px at 90% 90%,#7c3aed 0%,transparent 50%),#0b1220}'+
+'#ttLg .c{width:100%;max-width:400px;background:rgba(15,23,42,.88);backdrop-filter:blur(14px);border:1px solid rgba(148,163,184,.25);border-radius:22px;padding:30px 26px;color:#e2e8f0;box-shadow:0 30px 80px rgba(0,0,0,.55)}'+
+'#ttLg .lg{width:58px;height:58px;border-radius:16px;background:linear-gradient(135deg,#3b82f6,#8b5cf6);display:flex;align-items:center;justify-content:center;font-size:28px;margin:0 auto 14px}'+
+'#ttLg h1{margin:0;text-align:center;font-size:22px;font-weight:800;color:#fff}#ttLg .s{text-align:center;font-size:13px;color:#94a3b8;margin:4px 0 20px}'+
+'#ttLg label{display:block;font-size:12px;font-weight:600;color:#94a3b8;margin:12px 0 5px}'+
+'#ttLg .f{position:relative}#ttLg input{width:100%;box-sizing:border-box;background:#0f172a;color:#f1f5f9;border:1px solid #334155;border-radius:12px;padding:12px 14px;font-size:15px;outline:none}'+
+'#ttLg input:focus{border-color:#60a5fa;box-shadow:0 0 0 3px rgba(96,165,250,.25)}#ttLg .ojo{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;color:#94a3b8;cursor:pointer;font-size:16px;padding:6px;min-height:0}'+
+'#ttLg .b{width:100%;margin-top:20px;padding:13px;border:none;border-radius:12px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;font-size:15px;font-weight:700;cursor:pointer;min-height:0}#ttLg .b:disabled{opacity:.6;cursor:default}'+
+'#ttLg .m{min-height:18px;margin-top:12px;font-size:13px;text-align:center;color:#fca5a5}#ttLg .a{display:block;text-align:center;margin-top:10px;font-size:12px;color:#94a3b8;cursor:pointer;text-decoration:underline}'+
+'#ttChip{position:fixed;right:10px;bottom:10px;z-index:2147483000;display:flex;align-items:center;gap:8px;background:rgba(15,23,42,.92);color:#e2e8f0;border:1px solid #334155;border-radius:999px;padding:6px 8px 6px 12px;font:600 12px Segoe UI,Arial,sans-serif;box-shadow:0 3px 12px rgba(0,0,0,.45)}'+
+'#ttChip button{border:none;border-radius:999px;padding:5px 10px;background:#334155;color:#e2e8f0;font:700 11px Segoe UI,Arial,sans-serif;cursor:pointer;min-height:0}#ttChip .x{background:#7c3aed;color:#fff}';
+var CSS2='#ttLg{background:rgba(2,6,23,.92)!important}'+
+'#ttLg .c{background:#fff!important;border:none!important;color:#0f172a;box-shadow:0 24px 60px rgba(0,0,0,.55)!important;backdrop-filter:none!important}'+
+'#ttLg h1{color:#0f172a!important;font-size:24px!important}#ttLg .s{color:#64748b!important}'+
+'#ttLg label{color:#0f172a!important;font-size:14px!important;font-weight:700!important}'+
+'#ttLg input{background:#fff!important;color:#0f172a!important;border:1px solid #cbd5e1!important;border-radius:10px!important;font-size:15px!important}'+
+'#ttLg input::placeholder{color:#94a3b8}#ttLg input:focus{border-color:#2563eb!important;box-shadow:0 0 0 3px rgba(37,99,235,.2)!important}'+
+'#ttLg .ojo{color:#334155!important}#ttLg .b{background:#0b5cff!important;border-radius:10px!important;font-size:16px!important}'+
+'#ttLg .m{color:#dc2626}#ttLg .a{color:#0b5cff!important;text-decoration:underline;font-weight:700}'+
+'#ttLg .lg{background:#16a34a!important}';
+function estilo(){if(document.getElementById('ttLgCss'))return;var s=document.createElement('style');s.id='ttLgCss';s.textContent=CSS+CSS2;(document.head||document.documentElement).appendChild(s);}
+function esc(t){return String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function cerrarOv(){if(ov&&ov.parentNode)ov.parentNode.removeChild(ov);ov=null;}
+function mostrar(modo,negocio){
+  if(!document.body){document.addEventListener('DOMContentLoaded',function(){mostrar(modo,negocio)});return;}
+  estilo();cerrarOv();modo=modo||'login';
+  var crear=(modo==='crear');
+  ov=document.createElement('div');ov.id='ttLg';
+  ov.innerHTML='<div class="c"><div class="lg">'+(crear?'\uD83D\uDEE1\uFE0F':'\uD83D\uDD10')+'</div>'+
+    '<h1>'+esc(negocio||'Panel de la PC')+'</h1>'+
+    '<div class="s">'+(crear?'Crea el administrador para proteger el panel':'Inicia sesi\u00F3n para continuar')+'</div>'+
+    '<label>\uD83D\uDC64 Usuario</label><div class="f"><input id="ttU" placeholder="tu usuario" autocomplete="username" maxlength="30" spellcheck="false"></div>'+
+    (crear?'<label>Nombre (opcional)</label><div class="f"><input id="ttN" maxlength="60"></div>':'')+
+    '<label>\uD83D\uDD12 Contrase\u00F1a</label><div class="f"><input id="ttP" placeholder="'+(crear?'M\u00EDnimo 8 caracteres':'Tu contrase\u00F1a')+'" type="password" autocomplete="'+(crear?'new-password':'current-password')+'" maxlength="100"><button type="button" class="ojo" id="ttOjo" title="Mostrar">\uD83D\uDC41</button></div>'+
+    (crear?'<label>Repite la contrase\u00F1a</label><div class="f"><input id="ttP2" type="password" autocomplete="new-password" maxlength="100"></div>':'')+
+    '<div class="m" id="ttM"></div><button class="b" id="ttB">'+(crear?'Crear administrador':'Entrar')+'</button>'+
+    (crear?'':'<a class="a" id="ttMaestra">Entrar con la clave de administrador</a>')+'</div>';
+  document.body.appendChild(ov);
+  var U=ov.querySelector('#ttU'),P=ov.querySelector('#ttP'),M=ov.querySelector('#ttM'),B=ov.querySelector('#ttB');
+  ov.querySelector('#ttOjo').onclick=function(){P.type=(P.type==='password')?'text':'password';};
+  function err(t){M.style.color='#dc2626';M.textContent=t;}
+  function ir(){
+    var u=U.value.trim(),p=P.value;
+    if(!u||!p){err('Escribe usuario y contrase\u00F1a.');return;}
+    if(crear){var p2=ov.querySelector('#ttP2').value;if(p.length<8){err('La contrase\u00F1a debe tener al menos 8 caracteres.');return;}if(p!==p2){err('Las contrase\u00F1as no coinciden.');return;}}
+    B.disabled=true;M.style.color='#64748b';M.textContent='Comprobando...';
+    var cuerpo=crear?{usuario:u,nombre:(ov.querySelector('#ttN').value||'').trim(),clave:p}:{usuario:u,clave:p};
+    of(crear?'/api/login/crear-admin':'/api/login',{method:'POST',body:JSON.stringify(cuerpo)}).then(function(r){return r.json().catch(function(){return null;});}).then(function(j){
+      if(j&&j.ok&&j.token){guardar(j.token);location.reload();return;}
+      B.disabled=false;err((j&&j.error)||'No se pudo entrar.');
+    }).catch(function(){B.disabled=false;err('Sin conexi\u00F3n con la PC.');});
+  }
+  B.onclick=ir;
+  ov.addEventListener('keydown',function(e){if(e.key==='Enter')ir();});
+  var mt=ov.querySelector('#ttMaestra');
+  if(mt)mt.onclick=function(){
+    var c=prompt('Clave de administrador de la PC (men\u00FA, PIN de vendedores):');if(!c)return;
+    of('/api/admin/entrar',{method:'POST',body:JSON.stringify({clave:c})}).then(function(r){return r.json().catch(function(){return null;});}).then(function(j){
+      if(j&&j.ok&&j.token){guardar(j.token);location.reload();}else err((j&&j.error)||'Clave incorrecta.');
+    }).catch(function(){err('Sin conexi\u00F3n con la PC.');});
+  };
+  setTimeout(function(){U.focus()},60);
+}
+var MAPA=[
+ [/abrirRepos|abrirCompras|abrirMinAxis|abrirEstatico|abrirComprasProv|\/etiquetas/,'pc.almacen'],
+ [/abrirCostos/,'pc.catalogo'],
+ [/abrirDevolucion/,'pc.pedidos'],
+ [/abrirPermisos|abrirPines/,'pc.vendedores'],
+ [/abrirAuditoria|\/auditoria/,'pc.auditoria'],
+ [/abrirUsuarios/,'pc.usuarios'],
+ [/abrirSeries|abrirRecibo|abrirColores|abrirRed\b|abrirRespaldo|abrirConfigAxis|abrirConfig\(|importarFotosCatalogo|zipFotosPC|alternarOrigenDatos|alternarOcultarSinStock|alternarPermitirDescuentos|alternarPermitirBorradores|alternarUnirPedidos|alternarAutoservicioDestino|abrirSinonimos|generarTarjetaImprimir|imprimirTarjetaTermica/,'pc.config']
+];
+function ocultarSegunRol(){
+  if(!ses||!ses.permisos)return;
+  var tiene={};ses.permisos.forEach(function(k){tiene[k]=1;});
+  var bs=document.querySelectorAll('button[onclick],label[onclick]');
+  for(var i=0;i<bs.length;i++){
+    var oc=bs[i].getAttribute('onclick')||'';
+    for(var j=0;j<MAPA.length;j++){
+      if(MAPA[j][0].test(oc)){if(!tiene[MAPA[j][1]])bs[i].style.display='none';break;}
+    }
+  }
+}
+function ponerChip(){
+  estilo();
+  if(!document.body){document.addEventListener('DOMContentLoaded',ponerChip);return;}
+  if(chip&&chip.parentNode)chip.parentNode.removeChild(chip);
+  if(!ses)return;
+  chip=document.createElement('div');chip.id='ttChip';
+  if(ses.sinUsuarios){
+    chip.innerHTML='<span>\u26A0\uFE0F Panel sin usuarios</span><button class="x" id="ttCrear">Crear administrador</button>';
+    document.body.appendChild(chip);chip.querySelector('#ttCrear').onclick=function(){mostrar('crear',window.__ttNegocio)};
+    return;
+  }
+  chip.innerHTML='<span>\uD83D\uDC64 '+esc(ses.nombre||ses.usuario)+' \u00B7 '+esc(ses.rol)+'</span><button id="ttSalir">Salir</button>';
+  document.body.appendChild(chip);
+  chip.querySelector('#ttSalir').onclick=function(){
+    of('/api/logout',{method:'POST',headers:{'X-Admin-Token':tok()}}).catch(function(){}).then(function(){guardar('');location.reload();});
+  };
+}
+function consultar(){
+  var h={};if(tok())h['X-Admin-Token']=tok();
+  of('/api/sesion',{headers:h}).then(function(r){return r.json();}).then(function(j){
+    window.__ttNegocio=j.negocio||'';
+    if(j.logueado){ses=j.sesion;window.__ttSesion=ses;ponerChip();ocultarSegunRol();setTimeout(ocultarSegunRol,800);if(ses&&ses.sinUsuarios&&!window.__ttAutoCrear){window.__ttAutoCrear=1;mostrar('crear',j.negocio);}return;}
+    if(j.hayUsuarios){ses=null;mostrar('login',j.negocio);}
+  }).catch(function(){});
+}
+window.ttSesion=function(){return ses;};
+window.ttTienePermiso=function(k){return !!(ses&&ses.permisos&&ses.permisos.indexOf(k)>=0);};
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',consultar);else consultar();
+})();</script>
+'@
+# Esquina con la tasa del dolar (Panel de la PC): se puede mover con el dedo o el raton, ocultar a un circulo y llevar a cualquier esquina.
+$global:tasaWidgetJs = @'
+<script>(function(){
+if(window.__ttTasa)return;window.__ttTasa=1;
+var KP='tt_tasa_pos',KO='tt_tasa_oculta',el=null,val=0,ocup=false;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch(e){}return null;}
+function fmt(n){try{return Number(n).toLocaleString('es',{minimumFractionDigits:2,maximumFractionDigits:2});}catch(e){return Number(n).toFixed(2);}}
+var CSS='#ttTasa{position:fixed;z-index:2147482000;display:flex;align-items:center;gap:6px;background:rgba(15,23,42,.94);color:#e2e8f0;border:1px solid #334155;border-radius:999px;padding:6px 8px 6px 12px;font:700 13px Segoe UI,Arial,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.5);cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none}'+
+'#ttTasa.arr{cursor:grabbing}#ttTasa .v{color:#4ade80;font-size:15px;cursor:pointer}#ttTasa .e{color:#94a3b8;font-size:11px;font-weight:600}'+
+'#ttTasa button{border:none;border-radius:999px;width:24px;height:24px;padding:0;background:#334155;color:#e2e8f0;font:700 13px Arial,sans-serif;cursor:pointer;min-height:0;display:flex;align-items:center;justify-content:center}'+
+'#ttTasa.min{padding:0;width:38px;height:38px;justify-content:center;gap:0;background:rgba(21,128,61,.95);border-color:#4ade80}#ttTasa.min .v,#ttTasa.min .e,#ttTasa.min button{display:none}#ttTasa .ic{font-size:18px;display:none}#ttTasa.min .ic{display:block}';
+function limitar(l,t){var w=el.offsetWidth,h=el.offsetHeight;return {l:Math.max(0,Math.min(window.innerWidth-w,l)),t:Math.max(0,Math.min(window.innerHeight-h,t))};}
+function poner(l,t,guardar){var p=limitar(l,t);el.style.left=p.l+'px';el.style.top=p.t+'px';el.style.right='auto';el.style.bottom='auto';if(guardar)ls(KP,JSON.stringify(p));}
+function esquina(n){
+  var w=el.offsetWidth,h=el.offsetHeight,m=12,W=window.innerWidth,H=window.innerHeight;
+  var c=[[m,m],[W-w-m,m],[W-w-m,H-h-m],[m,H-h-m]][n%4];poner(c[0],c[1],true);ls('tt_tasa_esq',String(n%4));
+}
+function pintar(){
+  var min=(ls(KO)==='1');
+  el.className=min?'min':'';
+  el.innerHTML='<span class="ic">\uD83D\uDCB5</span><span class="e">1 USD =</span><span class="v" title="Toca para cambiar la tasa">'+(val>0?'$'+fmt(val):'sin definir')+'</span>'+
+    '<button type="button" data-a="esq" title="Mover a otra esquina">\u2922</button><button type="button" data-a="min" title="Ocultar">\u2212</button>';
+  el.title=min?'Tasa del d\u00F3lar: '+(val>0?'$'+fmt(val):'sin definir')+' (toca para mostrar)':'';
+  var g=null;try{g=JSON.parse(ls(KP)||'null');}catch(e){}
+  if(g&&typeof g.l==='number')poner(g.l,g.t,false);else{el.style.left='12px';el.style.bottom='12px';el.style.top='auto';}
+}
+function refrescar(){
+  if(document.hidden||ocup)return;
+  fetch('/api/config').then(function(r){return r.json();}).then(function(c){
+    var n=parseFloat(c&&c.tasaDolar)||0;if(n!==val){val=n;pintar();}
+  }).catch(function(){});
+}
+function cambiar(){
+  var s=window.ttSesion&&window.ttSesion();
+  if(s&&window.ttTienePermiso&&!window.ttTienePermiso('pc.config')){alert('Tu usuario no puede cambiar la tasa.');return;}
+  var t=prompt('Tasa del d\u00F3lar (cu\u00E1nto vale 1 USD):',val>0?String(val):'');
+  if(t===null)return;
+  var n=parseFloat(String(t).replace(',','.'));
+  if(!(n>=0)){alert('Escribe un n\u00FAmero.');return;}
+  ocup=true;
+  fetch('/api/config',{method:'POST',body:JSON.stringify({tasaDolar:n})}).then(function(r){return r.json().catch(function(){return null;}).then(function(j){return {ok:r.ok,j:j};});}).then(function(x){
+    ocup=false;
+    if(!x.ok||(x.j&&x.j.ok===false)){alert((x.j&&x.j.error)||'No se pudo guardar la tasa.');return;}
+    val=n;pintar();try{var i=document.getElementById('tasaDolar');if(i)i.value=n>0?n:'';}catch(e){}
+  }).catch(function(){ocup=false;alert('Sin conexi\u00F3n con la PC.');});
+}
+function iniciar(){
+  if(!document.getElementById('btnMenuPC'))return;
+  var st=document.createElement('style');st.textContent=CSS;document.head.appendChild(st);
+  el=document.createElement('div');el.id='ttTasa';document.body.appendChild(el);
+  pintar();refrescar();setInterval(refrescar,15000);
+  window.addEventListener('focus',refrescar);
+  window.addEventListener('resize',function(){var g=null;try{g=JSON.parse(ls(KP)||'null');}catch(e){}if(g)poner(g.l,g.t,false);});
+  var tgt=null,arr=false,mov=false,x0=0,y0=0,l0=0,t0=0;
+  el.addEventListener('pointerdown',function(e){
+    if(e.button&&e.button!==0)return;
+    arr=true;tgt=e.target;mov=false;x0=e.clientX;y0=e.clientY;var r=el.getBoundingClientRect();l0=r.left;t0=r.top;
+    try{el.setPointerCapture(e.pointerId);}catch(x){}
+  });
+  el.addEventListener('pointermove',function(e){
+    if(!arr)return;var dx=e.clientX-x0,dy=e.clientY-y0;
+    if(!mov&&Math.abs(dx)+Math.abs(dy)<5)return;
+    mov=true;el.classList.add('arr');poner(l0+dx,t0+dy,false);
+  });
+  el.addEventListener('pointerup',function(e){
+    if(!arr)return;arr=false;el.classList.remove('arr');
+    try{el.releasePointerCapture(e.pointerId);}catch(x){}
+    if(mov){var r=el.getBoundingClientRect();poner(r.left,r.top,true);return;}
+    var a=tgt&&tgt.getAttribute&&tgt.getAttribute('data-a');
+    var min=(ls(KO)==='1');
+    if(min){ls(KO,null);pintar();return;}
+    if(a==='min'){ls(KO,'1');pintar();return;}
+    if(a==='esq'){esquina(parseInt(ls('tt_tasa_esq')||'0',10)+1);return;}
+    if(tgt&&tgt.classList&&tgt.classList.contains('v'))cambiar();
+  });
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',iniciar);else iniciar();
+})();</script>
+'@
 function Inyectar-Admin([string]$html) {
     $i = $html.IndexOf("<head>")
     if ($i -lt 0) { return $html }
-    return $html.Insert($i + 6, $global:adminRemotoJs)
+    return $html.Insert($i + 6, ($global:loginPcJs + $global:tasaWidgetJs))
 }
 
 
@@ -5549,7 +6000,11 @@ function Pin-Valido([string]$vendedor, $pinEnviado) {
     if (-not $global:pinesVendedores.ContainsKey($clave)) { return $false }
     $pinGuardado = [string]$global:pinesVendedores[$clave].pin
     if ([string]::IsNullOrEmpty($pinGuardado)) { return $true }
-    return ([string]$pinEnviado) -eq $pinGuardado
+    if ((Pin-Bloqueado $clave) -gt 0) { return $false }
+    $okPin = (Comparar-Textos ([string]$pinEnviado) $pinGuardado)
+    if ($okPin) { if ($global:pinFallos.ContainsKey($clave)) { [void]$global:pinFallos.Remove($clave) } }
+    else { Pin-Fallo $clave }
+    return $okPin
 }
 
 Cargar-ConfigApp
@@ -6753,6 +7208,67 @@ function Generar-TextoListaCompras($items) {
     return (Quitar-Acentos ($sb.ToString()))
 }
 
+# Orden de transferencia (que bajar de cada almacen al punto de venta): ticket de texto con CANT en blanco, MARCAR [ ] y firma.
+function Siguiente-NumeroTransferencia {
+    $ruta = Join-Path $datosDir "transferencia_numero.txt"
+    $n = 0
+    try { if (Test-Path -LiteralPath $ruta) { $n = [int](([string](Get-Content -LiteralPath $ruta -Raw)).Trim()) } } catch { $n = 0 }
+    $n++
+    try { Escribir-ArchivoConReintento -ruta $ruta -contenido ([string]$n) | Out-Null } catch {}
+    return $n
+}
+function Generar-TextoOrdenTransferencia($grupos, [int]$numero) {
+    $ancho = [int]$global:reciboCfg.ancho
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $sb = New-Object System.Text.StringBuilder
+    $sep = ("-" * $ancho)
+    $sepP = ("- " * [int][math]::Floor($ancho / 2)).TrimEnd()
+    $grande = Modo-Impresora 24
+    $normal = Modo-Impresora 0
+    if ($global:reciboCfg.estilo) { [void]$sb.Append(([string][char]27) + "@") }
+    [void]$sb.AppendLine($grande + (Centrar "ORDEN DE" $ancho) + $normal)
+    [void]$sb.AppendLine($grande + (Centrar "TRANSFERENCIA" $ancho) + $normal)
+    [void]$sb.AppendLine((Centrar "LOGISTICA & TRANSFERENCIAS" $ancho))
+    [void]$sb.AppendLine($sep)
+    [void]$sb.AppendLine("No: " + $numero.ToString("0000"))
+    [void]$sb.AppendLine("FECHA: " + (Get-Date).ToString("dd/MM/yyyy HH:mm", $inv))
+    $totSug = 0.0
+    foreach ($g in @($grupos)) {
+        $its = @($g.items)
+        if ($its.Count -eq 0) { continue }
+        $on = ([string]$g.nombre).Trim().ToUpperInvariant()
+        if (-not $on) { $on = "ALMACEN" }
+        if ($on.Length -gt 40) { $on = $on.Substring(0, 40) }
+        [void]$sb.AppendLine($sep)
+        foreach ($l in @(Partir-Texto ("ORIGEN: " + $on + " -> P. VENTA") $ancho)) { [void]$sb.AppendLine($l) }
+        [void]$sb.AppendLine($sep)
+        [void]$sb.AppendLine("CANT      PRODUCTO       MARCAR")
+        [void]$sb.AppendLine($sepP)
+        $k = 0
+        foreach ($it in $its) {
+            $k++
+            $nm = ([string]$it.nombre).Trim(); if ($nm.Length -gt 80) { $nm = $nm.Substring(0, 80) }
+            $sug = 0.0; try { $sug = [double]$it.cantidad } catch { $sug = 0.0 }
+            $totSug += $sug
+            [void]$sb.AppendLine("____ u.  " + $k.ToString("00") + "      [ ]")
+            foreach ($l in @(Partir-Texto $nm ($ancho - 2))) { [void]$sb.AppendLine("  " + $l) }
+            if ($sug -gt 0) { [void]$sb.AppendLine("  (sugerido: " + (Formato-Cantidad $sug) + ")") }
+        }
+    }
+    [void]$sb.AppendLine($sep)
+    [void]$sb.AppendLine("TOTAL UNIDADES: ____")
+    [void]$sb.AppendLine("(sugerido en total: " + (Formato-Cantidad $totSug) + ")")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("FIRMA / RECIBIDO:")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine(("_" * $ancho))
+    [void]$sb.AppendLine((Centrar "COMPROBANTE DE TRANSFERENCIA" $ancho))
+    [void]$sb.AppendLine((Centrar "SISTEMA DE CONTROL INTERNO" $ancho))
+    [void]$sb.Append("`n`n`n`n")
+    return (Quitar-Acentos ($sb.ToString()))
+}
+
 # ---------------- Etiquetas en la termica (ESC/POS, codigo de barras Code 128 nativo) ----------------
 function Escribir-Bytes($ms, [byte[]]$b) { $ms.Write($b, 0, $b.Length) }
 function Escribir-Texto($ms, [string]$t) {
@@ -7773,21 +8289,32 @@ function Dibujar-ComprobanteGarantia($d) {
 
     # --- Banda con el nombre del negocio ---
     $nombre = ([string]$d.nombre).Trim().ToUpperInvariant(); if (-not $nombre) { $nombre = "MI NEGOCIO" }
-    $hBanda = 84 * $s
-    $ruta = & $caja $M $y $ancho $hBanda (14 * $s)
-    if ($ahorro) { $g.DrawPath($pContorno, $ruta) } else { $g.FillPath($negro, $ruta) }
+    $tel = ([string]$d.tel).Trim()
+    $lema = ([string]$d.lema).Trim()
+    $dirTxt = ([string]$d.dir).Trim()
+    $fSm = & $fuente 14 $false
+    $linPie = $dirTxt
+    if ($tel) { if ($linPie) { $linPie = $linPie + "  " + $pto + "  Tel. " + $tel } else { $linPie = "Tel. " + $tel } }
+    $hPie = 0.0
+    if ($linPie) { $hPie = [double]$g.MeasureString($linPie, $fSm, [int]($ancho - 24 * $s)).Height }
+    $hLema = 0.0; if ($lema) { $hLema = 24 * $s }
     $tam = 30.0
     $fN = & $fuente $tam $true
     while ($tam -gt 14 -and $g.MeasureString($nombre, $fN).Width -gt ($ancho - 24 * $s)) { $tam = $tam - 2; $fN.Dispose(); $fN = & $fuente $tam $true }
-    $tel = ([string]$d.tel).Trim()
-    $yNom = if ($tel) { $y + 8 * $s } else { $y + 22 * $s }
-    $g.DrawString($nombre, $fN, $tb, (New-Object System.Drawing.RectangleF($M, $yNom, $ancho, (40 * $s))), $centro)
-    if ($tel) { $fT = & $fuente 15 $false; $g.DrawString("Tel. " + $tel, $fT, $tb, (New-Object System.Drawing.RectangleF($M, ($y + 50 * $s), $ancho, (26 * $s))), $centro) }
+    $hNom = 42 * $s
+    $hBanda = 10 * $s + $hNom + $hLema + $(if ($hPie -gt 0) { $hPie + 6 * $s } else { 0 }) + 10 * $s
+    $ruta = & $caja $M $y $ancho $hBanda (14 * $s)
+    if ($ahorro) { $g.DrawPath($pContorno, $ruta) } else { $g.FillPath($negro, $ruta) }
+    $yy = $y + 10 * $s
+    $g.DrawString($nombre, $fN, $tb, (New-Object System.Drawing.RectangleF($M, $yy, $ancho, $hNom)), $centro)
+    $yy = $yy + $hNom
+    if ($lema) { $fL = & $fuente 15 $false; $g.DrawString($lema, $fL, $tb, (New-Object System.Drawing.RectangleF($M, $yy, $ancho, $hLema)), $centro); $yy = $yy + $hLema }
+    if ($hPie -gt 0) { $g.DrawString($linPie, $fSm, $tb, (New-Object System.Drawing.RectangleF(($M + 12 * $s), ($yy + 4 * $s), ($ancho - 24 * $s), $hPie)), (& { $f = New-Object System.Drawing.StringFormat; $f.Alignment = [System.Drawing.StringAlignment]::Center; $f })) }
     $y = $y + $hBanda + 16 * $s
 
     # --- Titulo con lineas a los lados ---
     $titulo = "COMPROBANTE DE GARANT" + $I + "A"
-    $fTi = & $fuente 16 $true
+    $fTi = & $fuente 18 $true
     $wT = $g.MeasureString($titulo, $fTi).Width
     $g.DrawString($titulo, $fTi, $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, (26 * $s))), $centro)
     $lp = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](2 * $s))
@@ -7816,30 +8343,34 @@ function Dibujar-ComprobanteGarantia($d) {
     if ($dias -eq 1) { $txtD = "1 D" + $I + "A" }
     $xTxt = $M + 100 * $s; $wTxt = $ancho - 108 * $s
     $g.DrawString($txtD, $fD, $negro, (New-Object System.Drawing.RectangleF($xTxt, ($y + 14 * $s), $wTxt, (58 * $s))), $centro)
-    $fD2 = & $fuente 17 $true
+    $fD2 = & $fuente 19 $true
     $g.DrawString("de garant" + $I + "a", $fD2, $negro, (New-Object System.Drawing.RectangleF($xTxt, ($y + 70 * $s), $wTxt, (26 * $s))), $centro)
     $y = $y + $hB + 12 * $s
 
     # --- Pastilla negra con la fecha limite ---
     $hP = 40 * $s
     if ($ahorro) { $g.DrawPath($pContorno, (& $caja $M $y $ancho $hP ($hP / 2))) } else { $g.FillPath($negro, (& $caja $M $y $ancho $hP ($hP / 2))) }
-    $fP = & $fuente 18 $true
+    $fP = & $fuente 20 $true
     $g.DrawString("V" + $A + "LIDA HASTA  " + ([datetime]$d.vence).ToString("dd/MM/yyyy"), $fP, $tb, (New-Object System.Drawing.RectangleF($M, $y, $ancho, $hP)), $centro)
     $y = $y + $hP + 8 * $s
-    $fI = & $fuente 14 $false
+    $fI = & $fuente 16 $false
     $info = "Compra: " + ([datetime]$d.fecha).ToString("dd/MM/yyyy HH:mm") + "  " + $pto + "  Venta " + "N" + $nro + " " + [string]$d.venta
     $hI = [double]$g.MeasureString($info, $fI, [int]$ancho).Height
     $g.DrawString($info, $fI, $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, $hI)), (& { $f = New-Object System.Drawing.StringFormat; $f.Alignment = [System.Drawing.StringAlignment]::Center; $f }))
-    $y = $y + $hI + 14 * $s
+    $y = $y + $hI + 8 * $s
+    $fAt = & $fuente 15 $false
+    $g.DrawString("Atendido por:", $fAt, $negro, (New-Object System.Drawing.RectangleF($M, $y, (110 * $s), (24 * $s))), $izq)
+    $g.DrawLine($lp, [single]($M + 104 * $s), [single]($y + 19 * $s), [single]($W - $M), [single]($y + 19 * $s))
+    $y = $y + 34 * $s
 
     # --- Productos cubiertos ---
-    $fS = & $fuente 13 $true
+    $fS = & $fuente 15 $true
     $tS = "PRODUCTOS CUBIERTOS"
     $wS = $g.MeasureString($tS, $fS).Width
     $g.DrawString($tS, $fS, $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, (22 * $s))), $izq)
     $g.DrawLine($lp, [single]($M + $wS + 6 * $s), [single]($y + 11 * $s), [single]($W - $M), [single]($y + 11 * $s))
     $y = $y + 28 * $s
-    $fIt = & $fuente 18 $true
+    $fIt = & $fuente 20 $true
     $pPunt = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](1.5 * $s)); $pPunt.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dot
     $pOk = New-Object System.Drawing.Pen($cMarca, [single](3 * $s)); $pOk.StartCap = [System.Drawing.Drawing2D.LineCap]::Round; $pOk.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
     $wNom = $ancho - 34 * $s - 46 * $s
@@ -7853,7 +8384,11 @@ function Dibujar-ComprobanteGarantia($d) {
         $g.DrawString($nm, $fIt, $negro, (New-Object System.Drawing.RectangleF(($M + 34 * $s), $y, $wNom, $hFila)), $izq)
         $q = [double]$it.qty
         if ($q -gt 1.0001 -or $q -lt 0.9999) { $g.DrawString("x" + [string]([math]::Round($q, 2)), $fIt, $negro, (New-Object System.Drawing.RectangleF(($W - $M - 46 * $s), $y, (46 * $s), $hFila)), $der) }
-        $y = $y + $hFila + 6 * $s
+        $y = $y + $hFila + 2 * $s
+        $fSn = & $fuente 14 $false
+        $g.DrawString("S/N:", $fSn, $negro, (New-Object System.Drawing.RectangleF(($M + 34 * $s), $y, (48 * $s), (24 * $s))), $izq)
+        $g.DrawLine($lp, [single]($M + 80 * $s), [single]($y + 17 * $s), [single]($W - $M - 8 * $s), [single]($y + 17 * $s))
+        $y = $y + 30 * $s
         $g.DrawLine($pPunt, [single]$M, [single]$y, [single]($W - $M), [single]$y)
         $y = $y + 8 * $s
     }
@@ -7862,16 +8397,19 @@ function Dibujar-ComprobanteGarantia($d) {
     # --- Condiciones (cuadro punteado) ---
     $cond = ([string]$d.cond).Trim()
     if ($cond) {
-        $fC = & $fuente 13 $false
-        $hC = [double]$g.MeasureString($cond, $fC, [int]($ancho - 24 * $s)).Height
+        $fC = & $fuente 15 $false
+        $fImp = & $fuente 15 $true
+        $hImp = 22 * $s
+        $hC = [double]$g.MeasureString($cond, $fC, [int]($ancho - 24 * $s)).Height + $hImp
         $pD = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](2 * $s)); $pD.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
         $g.DrawPath($pD, (& $caja $M $y $ancho ($hC + 20 * $s) (10 * $s)))
-        $g.DrawString($cond, $fC, $negro, (New-Object System.Drawing.RectangleF(($M + 12 * $s), ($y + 10 * $s), ($ancho - 24 * $s), $hC)), (& { $f = New-Object System.Drawing.StringFormat; $f.Alignment = [System.Drawing.StringAlignment]::Center; $f }))
+        $g.DrawString("IMPORTANTE", $fImp, $negro, (New-Object System.Drawing.RectangleF($M, ($y + 8 * $s), $ancho, $hImp)), $centro)
+        $g.DrawString($cond, $fC, $negro, (New-Object System.Drawing.RectangleF(($M + 12 * $s), ($y + 10 * $s + $hImp), ($ancho - 24 * $s), ($hC - $hImp))), (& { $f = New-Object System.Drawing.StringFormat; $f.Alignment = [System.Drawing.StringAlignment]::Center; $f }))
         $y = $y + $hC + 20 * $s + 16 * $s
     }
 
     # --- Despedida ---
-    $fG = & $fuente 19 $true
+    $fG = & $fuente 21 $true
     $g.DrawString("" + [char]0x00A1 + "Gracias por su compra!", $fG, $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, (30 * $s))), $centro)
     $y = $y + 38 * $s
     $pT = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](1.5 * $s)); $pT.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
@@ -7885,10 +8423,138 @@ function Dibujar-ComprobanteGarantia($d) {
     return $fin
 }
 
-function Imprimir-ComprobanteGarantia($d) {
+# Orden de transferencia (que bajar del almacen) dibujada como imagen, mismo estilo del comprobante de garantia: contornos, poco negro.
+function Dibujar-OrdenTransferencia($d) {
+    Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+    $W = 384; if ([int]$global:reciboCfg.ancho -gt 32) { $W = 576 }
+    $s = $W / 384.0
+    $M = [int](14 * $s)
+    $negro = [System.Drawing.Brushes]::Black
+    $bmp = New-Object System.Drawing.Bitmap($W, 12000)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.Clear([System.Drawing.Color]::White)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+    $px = [System.Drawing.GraphicsUnit]::Pixel
+    $fuente = { param([double]$t, [bool]$b) New-Object System.Drawing.Font("Segoe UI", [single]($t * $s), $(if ($b) { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular }), [System.Drawing.GraphicsUnit]::Pixel) }
+    $centro = New-Object System.Drawing.StringFormat; $centro.Alignment = [System.Drawing.StringAlignment]::Center; $centro.LineAlignment = [System.Drawing.StringAlignment]::Center
+    $izq = New-Object System.Drawing.StringFormat; $izq.Alignment = [System.Drawing.StringAlignment]::Near
+    $der = New-Object System.Drawing.StringFormat; $der.Alignment = [System.Drawing.StringAlignment]::Far
+    $pG = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](3.5 * $s))
+    $pF = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](2 * $s))
+    $pP = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](1.5 * $s)); $pP.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dot
+    $pD = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, [single](1.5 * $s)); $pD.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
+    $caja = {
+        param([single]$x, [single]$y, [single]$w, [single]$h, [single]$r)
+        $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $dd = $r * 2
+        $p.AddArc($x, $y, $dd, $dd, 180, 90); $p.AddArc($x + $w - $dd, $y, $dd, $dd, 270, 90)
+        $p.AddArc($x + $w - $dd, $y + $h - $dd, $dd, $dd, 0, 90); $p.AddArc($x, $y + $h - $dd, $dd, $dd, 90, 90)
+        $p.CloseFigure(); return $p
+    }
+    $I = [string][char]0x00CD; $flecha = [string][char]0x2192; $pto = [string][char]0x2022; $nro = [string][char]0x00BA
+    $y = [double]$M
+    $ancho = [double]($W - 2 * $M)
+
+    # --- Encabezado ---
+    $hH = 84 * $s
+    $g.DrawPath($pG, (& $caja $M $y $ancho $hH (12 * $s)))
+    $fS = & $fuente 13 $false
+    $g.DrawString("LOG" + $I + "STICA & TRANSFERENCIAS", $fS, $negro, (New-Object System.Drawing.RectangleF($M, ($y + 6 * $s), $ancho, (22 * $s))), $centro)
+    $tit = "ORDEN DE TRANSFERENCIA"
+    $tam = 25.0
+    $fT = & $fuente $tam $true
+    while ($tam -gt 12 -and $g.MeasureString($tit, $fT).Width -gt ($ancho - 16 * $s)) { $tam = $tam - 1; $fT.Dispose(); $fT = & $fuente $tam $true }
+    $g.DrawString($tit, $fT, $negro, (New-Object System.Drawing.RectangleF($M, ($y + 32 * $s), $ancho, (44 * $s))), $centro)
+    $y = $y + $hH + 12 * $s
+
+    # --- Numero y fecha ---
+    $fN = & $fuente 17 $true
+    $g.DrawString("N" + $nro + " " + ([int]$d.numero).ToString("0000"), $fN, $negro, (New-Object System.Drawing.RectangleF($M, $y, ($ancho / 2), (26 * $s))), $izq)
+    $g.DrawString(([datetime]$d.fecha).ToString("dd/MM/yyyy"), $fN, $negro, (New-Object System.Drawing.RectangleF(($M + $ancho / 2), $y, ($ancho / 2), (26 * $s))), $der)
+    $y = $y + 26 * $s
+    $fH = & $fuente 14 $false
+    $g.DrawString("FECHA: " + ([datetime]$d.fecha).ToString("HH:mm") + " h", $fH, $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, (22 * $s))), $der)
+    $y = $y + 30 * $s
+
+    $fIt = & $fuente 16 $true
+    $fSug = & $fuente 12 $false
+    $fCol = & $fuente 13 $true
+    $xCant = $M; $wCant = 112 * $s
+    $xNom = $M + 120 * $s; $wMar = 40 * $s
+    $wNom = $ancho - 120 * $s - $wMar - 6 * $s
+    $totSug = 0.0
+    foreach ($gr in @($d.grupos)) {
+        $its = @($gr.items)
+        if ($its.Count -eq 0) { continue }
+        $on = ([string]$gr.nombre).Trim().ToUpperInvariant(); if (-not $on) { $on = "ALMAC" + [string][char]0x00C9 + "N" }
+        if ($on.Length -gt 40) { $on = $on.Substring(0, 40) }
+        # Cinta de origen
+        $txtO = "ORIGEN: " + $on + "  " + $flecha + "  P. VENTA"
+        $fO = & $fuente 15 $true
+        $hO = [double]$g.MeasureString($txtO, $fO, [int]($ancho - 20 * $s)).Height + 14 * $s
+        $g.DrawPath($pF, (& $caja $M $y $ancho $hO (10 * $s)))
+        $g.DrawString($txtO, $fO, $negro, (New-Object System.Drawing.RectangleF(($M + 10 * $s), ($y + 7 * $s), ($ancho - 20 * $s), ($hO - 10 * $s))), $centro)
+        $y = $y + $hO + 8 * $s
+        # Cabecera de columnas
+        $g.DrawString("CANT", $fCol, $negro, (New-Object System.Drawing.RectangleF($xCant, $y, $wCant, (20 * $s))), $izq)
+        $g.DrawString("PRODUCTO", $fCol, $negro, (New-Object System.Drawing.RectangleF($xNom, $y, $wNom, (20 * $s))), $izq)
+        $g.DrawString("MARCAR", $fCol, $negro, (New-Object System.Drawing.RectangleF(($W - $M - 64 * $s), $y, (64 * $s), (20 * $s))), $der)
+        $y = $y + 22 * $s
+        $g.DrawLine($pF, [single]$M, [single]$y, [single]($W - $M), [single]$y)
+        $y = $y + 6 * $s
+        $k = 0
+        foreach ($it in $its) {
+            $k++
+            $nm = ([string]$it.nombre).Trim(); if ($nm.Length -gt 90) { $nm = $nm.Substring(0, 90) }
+            $sug = 0.0; try { $sug = [double]$it.cantidad } catch { $sug = 0.0 }
+            $totSug += $sug
+            $txtN = $k.ToString("00") + "  " + $nm
+            $hN = [double]$g.MeasureString($txtN, $fIt, [int]$wNom).Height
+            $hF = [math]::Max($hN, 56 * $s)
+            $g.DrawLine($pF, [single]$xCant, [single]($y + 30 * $s), [single]($xCant + 86 * $s), [single]($y + 30 * $s))
+            $g.DrawString("u.", $fIt, $negro, (New-Object System.Drawing.RectangleF(($xCant + 90 * $s), ($y + 8 * $s), (22 * $s), (26 * $s))), $izq)
+            if ($sug -gt 0) { $g.DrawString("sug. " + (Formato-Cantidad $sug), $fSug, $negro, (New-Object System.Drawing.RectangleF($xCant, ($y + 34 * $s), $wCant, (20 * $s))), $izq) }
+            $g.DrawString($txtN, $fIt, $negro, (New-Object System.Drawing.RectangleF($xNom, $y, $wNom, $hF)), $izq)
+            $g.DrawRectangle($pF, [single]($W - $M - 30 * $s), [single]($y + 2 * $s), [single](26 * $s), [single](26 * $s))
+            $y = $y + $hF + 6 * $s
+            $g.DrawLine($pP, [single]$M, [single]$y, [single]($W - $M), [single]$y)
+            $y = $y + 8 * $s
+        }
+        $y = $y + 6 * $s
+    }
+
+    # --- Total y firma ---
+    $g.DrawPath($pG, (& $caja $M $y $ancho (44 * $s) (10 * $s)))
+    $fTot = & $fuente 17 $true
+    $g.DrawString("TOTAL UNIDADES: ______", $fTot, $negro, (New-Object System.Drawing.RectangleF($M, ($y + 2 * $s), $ancho, (40 * $s))), $centro)
+    $y = $y + 50 * $s
+    $g.DrawString("(sugerido en total: " + (Formato-Cantidad $totSug) + ")", $fSug, $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, (20 * $s))), $centro)
+    $y = $y + 30 * $s
+    $g.DrawString("FIRMA / RECIBIDO:", $fCol, $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, (22 * $s))), $izq)
+    $y = $y + 58 * $s
+    $g.DrawLine($pF, [single]$M, [single]$y, [single]($W - $M), [single]$y)
+    $y = $y + 16 * $s
+    $g.DrawLine($pD, [single]$M, [single]$y, [single]($W - $M), [single]$y)
+    $y = $y + 10 * $s
+    $fPie = & $fuente 12 $true
+    $g.DrawString("COMPROBANTE DE TRANSFERENCIA", $fPie, $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, (20 * $s))), $centro)
+    $y = $y + 20 * $s
+    $g.DrawString("SISTEMA DE CONTROL INTERNO", (& $fuente 11 $false), $negro, (New-Object System.Drawing.RectangleF($M, $y, $ancho, (20 * $s))), $centro)
+    $y = $y + 34 * $s
+    $g.Dispose()
+    $alto = [int]([math]::Ceiling($y / 8.0) * 8)
+    if ($alto -gt 12000) { $alto = 12000 }
+    $rec = New-Object System.Drawing.Rectangle(0, 0, $W, $alto)
+    $fin = $bmp.Clone($rec, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $bmp.Dispose()
+    return $fin
+}
+
+function Imprimir-ComprobanteGarantia($d, [string]$tipo = "garantia") {
     $bmp = $null
     try {
-        $bmp = Dibujar-ComprobanteGarantia $d
+        if ($tipo -eq "transf") { $bmp = Dibujar-OrdenTransferencia $d } else { $bmp = Dibujar-ComprobanteGarantia $d }
         $bits = [GarantiaRaster]::Bits($bmp, 150)
         $w = [int]$bmp.Width; $h = [int]$bmp.Height; $bpr = [int]($w / 8)
         # Se manda en tandas pequenas con una pausa, para no saturar la impresora integrada ni su fuente.
@@ -7956,7 +8622,7 @@ function Imprimir-GarantiaVentaAxis($grupo) {
     $f0 = Get-Date
     try { $f0 = [datetime]::ParseExact([string]$grupo[$grupo.Count - 1].fecha, "yyyy-MM-dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture) } catch {}
     $dias = [int]$global:garantiaDias
-    $d = @{ nombre = [string]$global:reciboCfg.nombre; tel = [string]$global:reciboCfg.telefono; venta = [string]$grupo[0].acct; fecha = $f0; dias = $dias; vence = $f0.Date.AddDays($dias); items = @($items); cond = [string]$global:garantiaCondiciones }
+    $d = @{ nombre = [string]$global:reciboCfg.nombre; tel = [string]$global:reciboCfg.telefono; dir = [string]$global:reciboCfg.direccion; lema = ""; venta = [string]$grupo[0].acct; fecha = $f0; dias = $dias; vence = $f0.Date.AddDays($dias); items = @($items); cond = [string]$global:garantiaCondiciones }
     [void]$global:garantiaCola.Add([pscustomobject]@{ due = (Get-Date).AddSeconds([int]$global:garantiaRetraso); d = $d; venta = [string]$grupo[0].acct })
     Write-Host ("[" + (Get-Date).ToString('HH:mm:ss') + "] Garantia: comprobante en cola (venta " + [string]$grupo[0].acct + "), sale en " + [int]$global:garantiaRetraso + " s")
 }
@@ -8463,6 +9129,7 @@ TT.iniciar('pc');
         <div class="sm-cuerpo">
           <button class="btn-nuevo-pedido" style="background:var(--tt-0369a1,#0369a1);" onclick="cerrarMenuPC(); abrirPines();">PIN de vendedores</button>
           <button class="btn-toggle" onclick="abrirPermisos()">Permisos de vendedores</button>
+          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirUsuarios();">Usuarios de la PC (login y roles)</button>
         </div>
       </div>
 
@@ -10564,6 +11231,25 @@ TT.iniciar('pc');
       document.querySelectorAll('.rnChk').forEach(function (c) { c.checked = !!on; });
       reposNomRefrescar();
     }
+    async function rnTicket() {
+      const sel = reposNomSel();
+      const grupos = {};
+      sel.forEach(function (x) {
+        (x.almacenes || []).forEach(function (a) {
+          if (a.bajar > 0) {
+            if (!grupos[a.id]) grupos[a.id] = { nombre: a.nombre || ('Almacen ' + a.id), items: [] };
+            grupos[a.id].items.push({ nombre: x.nombre, sku: x.sku || '', cantidad: a.bajar });
+          }
+        });
+      });
+      const lista = Object.keys(grupos).map(function (k) { return grupos[k]; });
+      if (lista.length === 0) { alert('No hay nada marcado para bajar.'); return; }
+      try {
+        const r = await fetch('/api/transferencia/imprimir', { method: 'POST', body: JSON.stringify({ grupos: lista }) });
+        const d = await r.json();
+        alert(d.ok ? ('Orden de transferencia No ' + d.numero + ' enviada a la impresora.') : (d.error || 'No se pudo imprimir.'));
+      } catch (e) { alert('No se pudo contactar con el servidor.'); }
+    }
     function rnImprimir() {
       const sel = reposNomSel();
       if (!sel.length) { mostrarBanner('No hay productos marcados.', 3000); return; }
@@ -10594,7 +11280,7 @@ TT.iniciar('pc');
         out.innerHTML = html; reposTexto = ''; return;
       }
       html += '<div style="font-size:18px; font-weight:800; color:var(--tt-ffffff,#fff); margin-bottom:8px;">Total: <span id="rnTotal"></span></div>' +
-        '<div style="margin-bottom:8px;"><button style="background:var(--tt-0369a1,#0369a1); color:var(--tt-ffffff,#fff); border:none; border-radius:6px; padding:5px 10px; font-size:12px; font-weight:600; cursor:pointer;" onclick="rnImprimir()">Imprimir</button></div>' +
+        '<div style="margin-bottom:8px;"><button style="background:var(--tt-0369a1,#0369a1); color:var(--tt-ffffff,#fff); border:none; border-radius:6px; padding:5px 10px; font-size:12px; font-weight:600; cursor:pointer;" onclick="rnImprimir()">Imprimir</button> <button style="background:var(--tt-0369a1,#0369a1); color:var(--tt-ffffff,#fff); border:none; border-radius:6px; padding:5px 10px; font-size:12px; font-weight:600; cursor:pointer;" onclick="rnTicket()">Ticket de transferencia</button></div>' +
         '<table style="width:100%; border-collapse:collapse; color:var(--tt-e2e8f0,#e2e8f0);"><thead><tr><th style="' + th + '"><input type="checkbox" id="rnTodo" title="Marcar o desmarcar todo" onchange="rnTodos(this.checked)"></th>' +
         '<th style="' + th + ' width:100%;">Nombre</th><th style="' + th + '">Actual</th><th style="' + th + '">Mínimo</th><th style="' + th + '">Normal</th><th style="' + th + '">Sugerencia</th><th style="' + th + '">Bajar</th></tr></thead><tbody>' +
         reposItemsNom.map(function (x, i) {
@@ -11585,6 +12271,96 @@ TT.iniciar('pc');
     const PC_CAJA = 'background:var(--tt-0f172a,#0f172a); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:9px 10px; margin-bottom:7px; font-size:13px; line-height:1.45;';
     const PC_AREA = 'width:100%; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:8px; font-size:13px; margin-bottom:8px;';
 
+    // ---- Usuarios de la PC (login, roles y permisos) ----
+    let usuData = { usuarios: [], roles: [], permisos: [] };
+    let usuEdit = null;   // null = formulario de usuario nuevo; numero = editando usuData.usuarios[n]
+    async function abrirUsuarios() {
+      pcModal('usuOverlay', 'Usuarios de la PC');
+      usuEdit = null;
+      await usuCargar();
+    }
+    async function usuCargar() {
+      const c = document.getElementById('usuOverlay_c'); if (!c) return;
+      const r = await pcApi('/api/usuarios');
+      if (!r.ok) { c.innerHTML = '<div style="color:var(--tt-fca5a5,#fca5a5);">' + escaparHtml(r.d.error || 'No se pudo cargar.') + '</div>'; return; }
+      usuData = r.d;
+      usuPintar();
+    }
+    function usuNombreRol(k) {
+      if (k === 'personalizado') return 'Personalizado';
+      const r = (usuData.roles || []).find(function (x) { return x.k === k; });
+      return r ? r.nombre : k;
+    }
+    function usuPintar() {
+      const c = document.getElementById('usuOverlay_c'); if (!c) return;
+      const inp = 'width:100%; box-sizing:border-box; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:8px; font-size:13px; margin-bottom:6px;';
+      const e = (usuEdit === null) ? null : usuData.usuarios[usuEdit];
+      const rolSel = e ? e.rol : 'caja';
+      let h = '<div style="font-size:12px; color:var(--tt-94a3b8,#94a3b8); margin-bottom:8px;">Cada usuario entra con su usuario y contrase\u00F1a y solo ve y usa lo que su rol permite.</div>';
+      h += (usuData.usuarios || []).map(function (u, i) {
+        const colores = u.activo ? 'var(--tt-86efac,#86efac)' : 'var(--tt-f87171,#f87171)';
+        return '<div style="' + PC_CAJA + '"><b style="color:var(--tt-ffffff,#fff); font-size:14px;">' + escaparHtml(u.nombre || u.usuario) + '</b> &middot; ' + escaparHtml(u.usuario) +
+          ' &middot; <span style="color:var(--tt-93c5fd,#93c5fd);">' + escaparHtml(usuNombreRol(u.rol)) + '</span> &middot; <span style="color:' + colores + ';">' + (u.activo ? 'Activo' : 'Desactivado') + '</span>' +
+          '<br><span style="color:var(--tt-94a3b8,#94a3b8);">' + (u.ultimoAcceso ? 'Ultimo acceso: ' + escaparHtml(u.ultimoAcceso) : 'Nunca ha entrado') + '</span>' +
+          '<div style="margin-top:4px;"><button style="' + PC_BTN + '" onclick="usuEditar(' + i + ')">Editar</button>' +
+          '<button style="' + PC_BTN + '" onclick="usuActivar(' + i + ')">' + (u.activo ? 'Desactivar' : 'Activar') + '</button>' +
+          '<button style="' + PC_BTN + ' background:var(--tt-7f1d1d,#7f1d1d);" onclick="usuBorrar(' + i + ')">Borrar</button></div></div>';
+      }).join('');
+      h += '<div style="' + PC_CAJA + '"><b style="color:var(--tt-ffffff,#fff);">' + (e ? 'Editar a ' + escaparHtml(e.usuario) : 'Usuario nuevo') + '</b><div style="margin-top:6px;">' +
+        '<input id="usuU" placeholder="Usuario (3 a 30 letras o numeros)" maxlength="30" style="' + inp + '"' + (e ? ' value="' + escaparHtml(e.usuario) + '" disabled' : '') + '>' +
+        '<input id="usuN" placeholder="Nombre" maxlength="60" style="' + inp + '"' + (e ? ' value="' + escaparHtml(e.nombre) + '"' : '') + '>' +
+        '<input id="usuC" type="password" autocomplete="new-password" placeholder="' + (e ? 'Contrase\u00F1a nueva (vacio = no cambia)' : 'Contrase\u00F1a (minimo 8 caracteres)') + '" maxlength="100" style="' + inp + '">' +
+        '<select id="usuR" onchange="usuRolCambio()" style="' + inp + '">' + (usuData.roles || []).map(function (r) { return '<option value="' + r.k + '"' + (r.k === rolSel ? ' selected' : '') + '>' + escaparHtml(r.nombre) + '</option>'; }).join('') +
+        '<option value="personalizado"' + (rolSel === 'personalizado' ? ' selected' : '') + '>Personalizado (elegir permisos)</option></select>' +
+        '<div id="usuPerms" style="font-size:12px; margin-bottom:6px;"></div>' +
+        '<button style="' + PC_BTN + '" onclick="usuGuardar()">' + (e ? 'Guardar cambios' : 'Crear usuario') + '</button>' +
+        (e ? '<button style="' + PC_BTN + ' background:var(--tt-475569,#475569);" onclick="usuEdit=null; usuPintar();">Cancelar</button>' : '') +
+        '<span id="usuMsg" style="margin-left:8px; font-size:12px; color:var(--tt-fca5a5,#fca5a5);"></span></div></div>';
+      c.innerHTML = h;
+      usuRolCambio(e ? e.permisos : null);
+    }
+    function usuRolCambio(permsActuales) {
+      const rol = document.getElementById('usuR').value;
+      const caja = document.getElementById('usuPerms'); if (!caja) return;
+      const r = (usuData.roles || []).find(function (x) { return x.k === rol; });
+      const personal = (rol === 'personalizado');
+      const base = personal ? (Array.isArray(permsActuales) ? permsActuales : []) : (r ? r.permisos : []);
+      caja.innerHTML = (usuData.permisos || []).map(function (p) {
+        return '<label style="display:block; margin:2px 0;"><input type="checkbox" id="usuP_' + p.k.replace(/\./g, '_') + '" data-k="' + p.k + '"' + (base.indexOf(p.k) >= 0 ? ' checked' : '') + (personal ? '' : ' disabled') + '> <b>' + escaparHtml(p.t) + '</b> <span style="color:var(--tt-94a3b8,#94a3b8);">' + escaparHtml(p.d) + '</span></label>';
+      }).join('');
+    }
+    function usuEditar(i) { usuEdit = i; usuPintar(); document.getElementById('usuOverlay_c').scrollTop = 99999; }
+    async function usuGuardar() {
+      const msg = document.getElementById('usuMsg'); msg.textContent = '';
+      const rol = document.getElementById('usuR').value;
+      const permisos = {};
+      document.querySelectorAll('#usuPerms input[data-k]').forEach(function (x) { permisos[x.getAttribute('data-k')] = x.checked; });
+      const e = (usuEdit === null) ? null : usuData.usuarios[usuEdit];
+      const clave = document.getElementById('usuC').value;
+      let r;
+      if (!e) {
+        r = await pcApi('/api/usuarios', { op: 'crear', usuario: document.getElementById('usuU').value.trim(), nombre: document.getElementById('usuN').value.trim(), clave: clave, rol: rol, permisos: permisos });
+      } else {
+        r = await pcApi('/api/usuarios', { op: 'editar', usuario: e.usuario, nombre: document.getElementById('usuN').value.trim(), rol: rol, permisos: permisos, activo: e.activo });
+        if (r.ok && clave) r = await pcApi('/api/usuarios', { op: 'clave', usuario: e.usuario, clave: clave });
+      }
+      if (!r.ok) { msg.textContent = r.d.error || 'No se pudo guardar.'; return; }
+      usuEdit = null;
+      await usuCargar();
+    }
+    async function usuActivar(i) {
+      const u = usuData.usuarios[i];
+      const r = await pcApi('/api/usuarios', { op: 'editar', usuario: u.usuario, nombre: u.nombre, rol: u.rol, permisos: (u.rol === 'personalizado') ? Object.fromEntries(u.permisos.map(function (k) { return [k, true]; })) : {}, activo: !u.activo });
+      if (!r.ok) alert(r.d.error || 'No se pudo cambiar.');
+      await usuCargar();
+    }
+    async function usuBorrar(i) {
+      const u = usuData.usuarios[i];
+      if (!confirm('Borrar al usuario ' + u.usuario + '? Esto no se puede deshacer.')) return;
+      const r = await pcApi('/api/usuarios', { op: 'borrar', usuario: u.usuario });
+      if (!r.ok) alert(r.d.error || 'No se pudo borrar.');
+      await usuCargar();
+    }
     // ---- Series y garantia (se llena desde el movil al armar el pedido) ----
     let serTimer = null;
     function abrirSeries() {
@@ -22121,11 +22897,11 @@ $htmlMetricas = @'
 
         const maxProd = Math.max(1, ...m.topProductos.map(p => p.cantidad));
         document.getElementById('listaProductos').innerHTML = m.topProductos.length === 0 ? '<div class="vacio">Sin ventas en este periodo.</div>' :
-          m.topProductos.map(p => '<div class="fila"><div class="nombre" title="' + p.nombre + '">' + p.nombre + '</div>' + barra(p.cantidad, maxProd, p.cantidad + ' uds') + '</div>').join('');
+          m.topProductos.map(p => '<div class="fila"><div class="nombre" title="' + escHtml(p.nombre) + '">' + escHtml(p.nombre) + '</div>' + barra(p.cantidad, maxProd, p.cantidad + ' uds') + '</div>').join('');
 
         const maxVend = Math.max(1, ...m.porVendedor.map(v => v.monto));
         document.getElementById('listaVendedores').innerHTML = m.porVendedor.length === 0 ? '<div class="vacio">Sin ventas en este periodo.</div>' :
-          m.porVendedor.map(v => '<div class="fila"><div class="nombre" title="' + v.vendedor + '">' + v.vendedor + '</div>' + barra(v.monto, maxVend, '$' + v.monto.toFixed(2)) + '</div>').join('');
+          m.porVendedor.map(v => '<div class="fila"><div class="nombre" title="' + escHtml(v.vendedor) + '">' + escHtml(v.vendedor) + '</div>' + barra(v.monto, maxVend, '$' + v.monto.toFixed(2)) + '</div>').join('');
 
         const maxHora = Math.max(1, ...m.porHora.map(h => h.pedidos));
         document.getElementById('listaHoras').innerHTML = m.porHora.map(h =>
@@ -24201,6 +24977,19 @@ while ($listener.IsListening) {
             $context.Response.Headers["Access-Control-Allow-Private-Network"] = "true"
         }
     } catch {}
+    try {
+        $context.Response.Headers["X-Content-Type-Options"] = "nosniff"
+        $context.Response.Headers["X-Frame-Options"] = "SAMEORIGIN"
+        $context.Response.Headers["Referrer-Policy"] = "no-referrer"
+    } catch {}
+    try {
+        $topeCuerpo = 40MB
+        if ($path -eq "/api/fotos/subir" -or $path -eq "/api/almacen/respaldo") { $topeCuerpo = 200MB }
+        if ($request.ContentLength64 -gt $topeCuerpo) {
+            Enviar-Json $context @{ ok = $false; error = "Archivo demasiado grande." } 413
+            continue
+        }
+    } catch {}
     if ($method -eq "OPTIONS") {
         try { $context.Response.StatusCode = 204; $context.Response.ContentLength64 = 0; $context.Response.OutputStream.Close() } catch {}
         continue
@@ -24262,7 +25051,19 @@ while ($listener.IsListening) {
         try { $vendHdr = [uri]::UnescapeDataString([string]$request.Headers["X-Vendedor"]) } catch { $vendHdr = "" }
         $vendHdr = $vendHdr.Trim()
         $esLocalGate = (Es-PeticionPC $request)
-        if ($permReq -and $vendHdr -and (-not $esLocalGate) -and (-not (Tiene-Permiso $vendHdr $permReq))) {
+        $permPcReq = Permiso-PC-De-Ruta $method $path
+        $bloqueoPc = $null
+        if ($permPcReq) {
+            $sesGate = Sesion-Actual $request
+            if (-not $sesGate) {
+                $bloqueoPc = @{ cod = 401; cuerpo = @{ ok = $false; error = "Inicia sesion en la PC para hacer esto."; requiereLogin = $true } }
+            } elseif (-not $sesGate.permisos[$permPcReq]) {
+                $bloqueoPc = @{ cod = 403; cuerpo = @{ ok = $false; error = ("Tu usuario no tiene permiso para: " + (Nombre-PermisoPc $permPcReq)); sinPermiso = $true; permiso = $permPcReq } }
+            }
+        }
+        if ($bloqueoPc) {
+            Enviar-Json $context $bloqueoPc.cuerpo $bloqueoPc.cod
+        } elseif ($permReq -and $vendHdr -and (-not $esLocalGate) -and (-not (Tiene-Permiso $vendHdr $permReq))) {
             Enviar-Json $context @{ ok = $false; error = "Tu usuario no tiene permiso para hacer esto. Pidele al encargado que lo active desde la PC."; sinPermiso = $true; permiso = $permReq } 403
 
         } elseif ($method -eq "GET" -and ($path -eq "/" -or $path -eq "/pc")) {
@@ -24300,11 +25101,24 @@ while ($listener.IsListening) {
             try {
                 $cuerpoT = (Leer-CuerpoTexto $request) | ConvertFrom-Json
                 $hT = Tienda-InfoLeer
-                if ($cuerpoT.info) { foreach ($pr in $cuerpoT.info.PSObject.Properties) { $hT[$pr.Name] = $pr.Value } }
+                if ($cuerpoT.info) { foreach ($pr in $cuerpoT.info.PSObject.Properties) {
+                    if ($pr.Name -notmatch '^[A-Za-z0-9_]{1,30}$') { continue }
+                    $vT = $pr.Value
+                    if ($vT -is [string] -and $vT.Length -gt 500) { $vT = $vT.Substring(0, 500) }
+                    $hT[$pr.Name] = $vT
+                } }
                 foreach ($qT in @("logo", "portada")) {
                     $dT = [string]$cuerpoT.$qT
                     if ($dT -match "^data:[^;]+;base64,(.+)$") {
-                        [System.IO.File]::WriteAllBytes((Tienda-ImgNombre $qT), [Convert]::FromBase64String($matches[1]))
+                        $bImg = [Convert]::FromBase64String($matches[1])
+                        $okImg = $false
+                        if ($bImg.Length -gt 12 -and $bImg.Length -le 6MB) {
+                            if ($bImg[0] -eq 0xFF -and $bImg[1] -eq 0xD8) { $okImg = $true }
+                            elseif ($bImg[0] -eq 0x89 -and $bImg[1] -eq 0x50 -and $bImg[2] -eq 0x4E -and $bImg[3] -eq 0x47) { $okImg = $true }
+                            elseif ($bImg[0] -eq 0x52 -and $bImg[1] -eq 0x49 -and $bImg[2] -eq 0x46 -and $bImg[3] -eq 0x46 -and $bImg[8] -eq 0x57 -and $bImg[9] -eq 0x45 -and $bImg[10] -eq 0x42 -and $bImg[11] -eq 0x50) { $okImg = $true }
+                        }
+                        if (-not $okImg) { throw "La imagen no es valida (usa JPG, PNG o WEBP de menos de 6 MB)." }
+                        [System.IO.File]::WriteAllBytes((Tienda-ImgNombre $qT), $bImg)
                         $hT[$qT] = $true
                     }
                 }
@@ -24326,7 +25140,7 @@ while ($listener.IsListening) {
             Enviar-Json $context @{ ok = $true; app = "toto-pedidos"; ip = [string]$request.LocalEndPoint.Address } 200 3
 
         } elseif ($method -eq "GET" -and $path -eq "/contador") {
-            Enviar-Respuesta -Context $context -Body (Inyectar-Guardian $htmlContador)
+            Enviar-Respuesta -Context $context -Body (Inyectar-Admin (Inyectar-Guardian $htmlContador))
 
         } elseif ($method -eq "GET" -and $path -eq "/api/caja-axis") {
             # Caja de AxisPOS por usuario o de todos, para el arqueo (Contador de Dinero). Si hay clave de administrador, se pide.
@@ -24341,7 +25155,7 @@ while ($listener.IsListening) {
                     Enviar-Json $context @{ ok = $false; error = "AxisPOS no esta activo (config_axis.json)." } 400
                 } elseif ($esperaCaja -gt 0) {
                     Enviar-Json $context @{ ok = $false; error = ("Demasiados intentos. Espera " + $esperaCaja + " segundos.") } 429
-                } elseif ((-not $esLocalCaja) -and (-not [string]::IsNullOrEmpty($global:posClaveHash)) -and ([string]::IsNullOrWhiteSpace($claveCaja) -or ((Pos-Hash $claveCaja.Trim()) -ne $global:posClaveHash))) {
+                } elseif ((-not $esLocalCaja) -and (-not [string]::IsNullOrEmpty($global:posClaveHash)) -and ([string]::IsNullOrWhiteSpace($claveCaja) -or (-not (Clave-Admin-Coincide $claveCaja.Trim())))) {
                     if (-not [string]::IsNullOrWhiteSpace($claveCaja)) { Pos-Fallo $ipCaja }
                     Enviar-Json $context @{ ok = $false; claveRequerida = $true; error = "Escribe la clave de administrador del servidor:" } 401
                 } else {
@@ -24945,7 +25759,7 @@ while ($listener.IsListening) {
             $reader.Close()
             $data = $bodyText | ConvertFrom-Json
 
-            if ($data.PSObject.Properties.Name -contains 'ruta' -and $data.ruta) {
+            if ($data.PSObject.Properties.Name -contains 'ruta' -and $data.ruta -and (Es-PeticionPC $request) -and (Ruta-ExcelValida ([string]$data.ruta))) {
                 $global:configExcel.ruta = [string]$data.ruta
                 $global:catalogoInfo.archivo = $global:configExcel.ruta
                 $global:catalogoMTimeProcesada = $null
@@ -24963,7 +25777,7 @@ while ($listener.IsListening) {
 
         } elseif ($method -eq "GET" -and $path -eq "/api/catalogo/archivo") {
             $ruta = $global:configExcel.ruta
-            if (-not $ruta -or -not (Test-Path $ruta)) {
+            if (-not $ruta -or -not (Ruta-ExcelValida ([string]$ruta)) -or -not (Test-Path -LiteralPath $ruta)) {
                 Enviar-Respuesta -Context $context -Body "No se encontro el archivo Excel configurado." -ContentType "text/plain; charset=utf-8" -StatusCode 404
             } else {
                 try {
@@ -25022,6 +25836,7 @@ while ($listener.IsListening) {
 
         } elseif ($method -eq "GET" -and $path -match "^/foto/grande/([^/]+)\.jpg$") {
             $skuFoto = [System.Uri]::UnescapeDataString($matches[1])
+            if ($skuFoto -notmatch '^[\w.\- ]{1,80}$' -or $skuFoto.Contains("..")) { $skuFoto = "_invalido_" }
             $rutaFoto = Join-Path (Join-Path (Join-Path $scriptDir "fotos_catalogo") "grande") ("$skuFoto.jpg")
             if (-not (Test-Path $rutaFoto)) {
                 # Fotos importadas antes de tener version "grande": se manda la chica.
@@ -25047,6 +25862,7 @@ while ($listener.IsListening) {
 
         } elseif ($method -eq "GET" -and $path -match "^/foto/([^/]+)\.jpg$") {
             $skuFoto = [System.Uri]::UnescapeDataString($matches[1])
+            if ($skuFoto -notmatch '^[\w.\- ]{1,80}$' -or $skuFoto.Contains("..")) { $skuFoto = "_invalido_" }
             $rutaFoto = Join-Path (Join-Path $scriptDir "fotos_catalogo") ("$skuFoto.jpg")
             if (Test-Path $rutaFoto) {
                 try {
@@ -25081,6 +25897,7 @@ while ($listener.IsListening) {
                 $bytesZip = $ms.ToArray()
                 $ms.Close()
                 if ($bytesZip.Length -eq 0) { throw "Archivo vacio." }
+                if ($bytesZip.Length -lt 4 -or $bytesZip[0] -ne 0x50 -or $bytesZip[1] -ne 0x4B) { throw "El archivo no es un ZIP." }
                 $nombreZip = "backup-catalogo-movil-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".zip"
                 $rutaZip = Join-Path $scriptDir $nombreZip
                 [System.IO.File]::WriteAllBytes($rutaZip, $bytesZip)
@@ -25961,7 +26778,7 @@ while ($listener.IsListening) {
                     } else {
                         $claveDel = ""
                         try { if ($dataG -and $dataG.clave) { $claveDel = ([string]$dataG.clave).Trim() } } catch { $claveDel = "" }
-                        if (-not $claveDel -or ((Pos-Hash $claveDel) -ne $global:posClaveHash)) {
+                        if (-not $claveDel -or (-not (Clave-Admin-Coincide ([string]$claveDel)))) {
                             Enviar-Json $context @{ ok = $false; error = "Clave de administrador incorrecta." } 403
                         } elseif ($opG -eq "del") {
                             $regG = $global:gastosCuentas.registros | Where-Object { [int]$_.id -eq [int]$dataG.id } | Select-Object -First 1
@@ -26251,7 +27068,7 @@ while ($listener.IsListening) {
             try { $esAutoCli = ($data.autoservicio -eq $true) } catch { $esAutoCli = $false }
             $errAutoCli = ""
             if ($esAutoCli) {
-                $nomCli = ([string]$data.vendedor).Trim()
+                $nomCli = ([regex]::Replace(([string]$data.vendedor), '[^\p{L}\p{N} ._\-]', '')).Trim()
                 if (-not $nomCli) { $nomCli = "Cliente" }
                 if ($nomCli.Length -gt 30) { $nomCli = $nomCli.Substring(0, 30) }
                 $itemsCli = New-Object System.Collections.ArrayList
@@ -26306,9 +27123,20 @@ while ($listener.IsListening) {
                 }
             }
 
+            if ($continuarPedido -and (-not $esAutoCli) -and ([string]::IsNullOrWhiteSpace([string]$data.vendedor)) -and (-not (Es-PeticionPC $request))) {
+                Enviar-Json $context @{ ok = $false; error = "Falta el vendedor."; sinPermiso = $true } 403
+                $continuarPedido = $false
+            }
             if ($continuarPedido -and (-not $esAutoCli) -and (-not (Pin-Valido ([string]$data.vendedor) $data.pin))) {
                 Enviar-Respuesta -Context $context -Body (@{ ok = $false; error = "PIN incorrecto para ese vendedor."; requierePin = $true } | ConvertTo-Json) -ContentType "application/json; charset=utf-8" -StatusCode 403
                 $continuarPedido = $false
+            }
+            if ($continuarPedido) {
+                $errItemsSrv = Validar-ItemsPedidoServidor $data
+                if ($errItemsSrv) {
+                    Enviar-Json $context @{ ok = $false; error = $errItemsSrv } 400
+                    $continuarPedido = $false
+                }
             }
 
             # Cobro por TRANSFERENCIA hecho por un vendedor: el monto que llego (el que
@@ -26717,19 +27545,182 @@ while ($listener.IsListening) {
             # Productos que aparecieron por primera vez en el ultimo Excel cargado (para sus etiquetas).
             Enviar-Json $context @{ ok = $true; fecha = [string]$global:productosNuevos.fecha; skus = @($global:productosNuevos.skus) } 200 4
 
+        } elseif ($method -eq "GET" -and $path -eq "/api/sesion") {
+            # Quien soy: lo usa la pantalla de login y el panel para mostrar u ocultar opciones.
+            $sesS = Sesion-Actual $request
+            $nomNeg = ""
+            try { $nomNeg = ([string]$global:reciboCfg.nombre).Trim() } catch {}
+            $locS = $false
+            try { $locS = [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address) } catch {}
+            if ($sesS) { Enviar-Json $context @{ ok = $true; logueado = $true; sesion = (Sesion-Info $sesS); hayUsuarios = ($global:usuariosPc.Count -gt 0); esLocal = $locS; negocio = $nomNeg } 200 }
+            else { Enviar-Json $context @{ ok = $true; logueado = $false; hayUsuarios = ($global:usuariosPc.Count -gt 0); esLocal = $locS; negocio = $nomNeg } 200 }
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/login") {
+            $dLg = $null
+            try { $dLg = Leer-CuerpoJson $request } catch { $dLg = $null }
+            $ipLg = [string]$request.RemoteEndPoint.Address
+            $usrLg = ""; $claveLg = ""
+            if ($dLg) { try { $usrLg = ([string]$dLg.usuario).Trim(); $claveLg = [string]$dLg.clave } catch {} }
+            $kUsr = "u:" + $usrLg.ToLowerInvariant() + "|" + $ipLg
+            $kIp = "ip:" + $ipLg
+            $esperaLg = [math]::Max((Pos-Bloqueado $kUsr), (Pos-Bloqueado $kIp))
+            if ($esperaLg -gt 0) {
+                Enviar-Json $context @{ ok = $false; error = ("Demasiados intentos. Espera " + $esperaLg + " segundos.") } 429
+            } elseif ((-not $usrLg) -or (-not $claveLg) -or ($usrLg.Length -gt 60) -or ($claveLg.Length -gt 200)) {
+                Enviar-Json $context @{ ok = $false; error = "Escribe tu usuario y tu contrasena." } 400
+            } else {
+                $uLg = $global:usuariosPc[$usrLg.ToLowerInvariant()]
+                $okLg = $false
+                if ($uLg -and $uLg.activo) { $okLg = [bool](Usuario-ClaveCorrecta $uLg $claveLg) }
+                else { try { [void](Hash-ClaveUsuario $claveLg (New-Object byte[] 16) $global:algHashPc) } catch {} }
+                if ($okLg) {
+                    foreach ($kk in @($kUsr, $kIp)) { try { if ($global:posIntentos.ContainsKey($kk)) { $global:posIntentos.Remove($kk) } } catch {} }
+                    $tokLg = Sesion-Nueva ([string]$usrLg.ToLowerInvariant()) $ipLg
+                    $uLg.ultimoAcceso = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                    try { Guardar-UsuariosPc } catch {}
+                    try { Registrar-Auditoria ([string]$uLg.usuario) "login" ("Entro al panel desde " + $ipLg) $null $null $false ("PC " + $ipLg) } catch {}
+                    $sesNueva = [pscustomobject]@{ usuario = [string]$uLg.usuario; nombre = [string]$uLg.nombre; rol = [string]$uLg.rol; permisos = (Usuario-Permisos $uLg); legacy = $false; sinUsuarios = $false }
+                    Enviar-Json $context @{ ok = $true; token = $tokLg; sesion = (Sesion-Info $sesNueva) } 200
+                } else {
+                    Pos-Fallo $kUsr; Pos-Fallo $kIp
+                    try { Registrar-Auditoria $(if ($usrLg) { $usrLg } else { "?" }) "login_fallido" ("Intento fallido desde " + $ipLg) $null $null $true ("PC " + $ipLg) } catch {}
+                    Enviar-Json $context @{ ok = $false; error = "Usuario o contrasena incorrectos." } 403
+                }
+            }
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/logout") {
+            $tokLo = ""
+            try { $tokLo = ([string]$request.Headers["X-Admin-Token"]).Trim() } catch {}
+            if ($tokLo) { try { [void]$global:sesionesPc.Remove((Pos-Hash $tokLo)) } catch {} }
+            Enviar-Json $context @{ ok = $true } 200
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/login/crear-admin") {
+            # Primer arranque: solo desde la propia PC y solo mientras no exista ningun usuario.
+            $dCa = $null
+            try { $dCa = Leer-CuerpoJson $request } catch { $dCa = $null }
+            $locCa = $false
+            try { $locCa = [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address) } catch {}
+            $usrCa = ""; $nomCa = ""; $claveCa = ""
+            if ($dCa) { try { $usrCa = ([string]$dCa.usuario).Trim(); $nomCa = ([string]$dCa.nombre).Trim(); $claveCa = [string]$dCa.clave } catch {} }
+            if ((-not $locCa) -or ($global:usuariosPc.Count -gt 0)) {
+                Enviar-Json $context @{ ok = $false; error = "El administrador solo se crea desde la PC y una sola vez." } 403
+            } elseif ($usrCa -notmatch '^[A-Za-z0-9._-]{3,30}$') {
+                Enviar-Json $context @{ ok = $false; error = "El usuario debe tener de 3 a 30 letras, numeros, punto, guion o guion bajo." } 400
+            } elseif (($claveCa.Length -lt 8) -or ($claveCa.Length -gt 100)) {
+                Enviar-Json $context @{ ok = $false; error = "La contrasena debe tener al menos 8 caracteres." } 400
+            } else {
+                if (-not $nomCa) { $nomCa = $usrCa }
+                if ($nomCa.Length -gt 60) { $nomCa = $nomCa.Substring(0, 60) }
+                $nuevoU = @{ usuario = $usrCa; nombre = $nomCa; rol = "admin"; permisos = @{}; salt = ""; hash = ""; alg = ""; activo = $true; creado = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss"); ultimoAcceso = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss") }
+                Usuario-PonerClave $nuevoU $claveCa
+                $global:usuariosPc[$usrCa.ToLowerInvariant()] = $nuevoU
+                Guardar-UsuariosPc
+                try { Registrar-Auditoria $usrCa "usuario_creado" "Se creo el administrador inicial" $null $null $true "PC" } catch {}
+                $tokCa = Sesion-Nueva ($usrCa.ToLowerInvariant()) ([string]$request.RemoteEndPoint.Address)
+                $sesCa = [pscustomobject]@{ usuario = $usrCa; nombre = $nomCa; rol = "admin"; permisos = (Usuario-Permisos $nuevoU); legacy = $false; sinUsuarios = $false }
+                Enviar-Json $context @{ ok = $true; token = $tokCa; sesion = (Sesion-Info $sesCa) } 200
+            }
+
+        } elseif ($method -eq "GET" -and $path -eq "/api/usuarios") {
+            $lu = New-Object System.Collections.ArrayList
+            foreach ($k in @($global:usuariosPc.Keys | Sort-Object)) {
+                $u = $global:usuariosPc[$k]
+                $pl = @(); $pe = Usuario-Permisos $u
+                foreach ($kp in @($pe.Keys)) { if ($pe[$kp]) { $pl += $kp } }
+                [void]$lu.Add(@{ usuario = [string]$u.usuario; nombre = [string]$u.nombre; rol = [string]$u.rol; activo = [bool]$u.activo; permisos = @($pl); ultimoAcceso = [string]$u.ultimoAcceso; creado = [string]$u.creado })
+            }
+            $rl = New-Object System.Collections.ArrayList
+            $rolesPc = Roles-Pc
+            foreach ($kr in @($rolesPc.Keys)) { [void]$rl.Add(@{ k = [string]$kr; nombre = [string]$rolesPc[$kr].nombre; permisos = @($rolesPc[$kr].permisos) }) }
+            Enviar-Json $context @{ ok = $true; usuarios = @($lu); roles = @($rl); permisos = @($global:catalogoPermisosPc | ForEach-Object { @{ k = $_.k; t = $_.t; d = $_.d } }) } 200 6
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/usuarios") {
+            $dUs = $null
+            try { $dUs = Leer-CuerpoJson $request } catch { $dUs = $null }
+            $sesUs = Sesion-Actual $request
+            $opUs = ""; $usrUs = ""
+            if ($dUs) { try { $opUs = ([string]$dUs.op).Trim(); $usrUs = ([string]$dUs.usuario).Trim() } catch {} }
+            $kUs = $usrUs.ToLowerInvariant()
+            $rolesValidos = Roles-Pc
+            $errUs = ""
+            if (-not $dUs) { $errUs = "Faltan datos." }
+            elseif ($opUs -eq "crear") {
+                $claveUs = [string]$dUs.clave
+                $rolUs = ([string]$dUs.rol).Trim()
+                if ($usrUs -notmatch '^[A-Za-z0-9._-]{3,30}$') { $errUs = "El usuario debe tener de 3 a 30 letras, numeros, punto, guion o guion bajo." }
+                elseif ($global:usuariosPc.ContainsKey($kUs)) { $errUs = "Ese usuario ya existe." }
+                elseif (($claveUs.Length -lt 8) -or ($claveUs.Length -gt 100)) { $errUs = "La contrasena debe tener al menos 8 caracteres." }
+                elseif ((-not $rolesValidos.Contains($rolUs)) -and ($rolUs -ne 'personalizado')) { $errUs = "Rol no valido." }
+                else {
+                    $permUs = @{}
+                    if ($rolUs -eq 'personalizado') { try { foreach ($pp in $dUs.permisos.PSObject.Properties) { $permUs[[string]$pp.Name] = [bool]$pp.Value } } catch {} }
+                    $nomUs = ([string]$dUs.nombre).Trim(); if (-not $nomUs) { $nomUs = $usrUs }; if ($nomUs.Length -gt 60) { $nomUs = $nomUs.Substring(0, 60) }
+                    $nu = @{ usuario = $usrUs; nombre = $nomUs; rol = $rolUs; permisos = $permUs; salt = ""; hash = ""; alg = ""; activo = $true; creado = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss"); ultimoAcceso = "" }
+                    Usuario-PonerClave $nu $claveUs
+                    $global:usuariosPc[$kUs] = $nu
+                    Guardar-UsuariosPc
+                    try { Registrar-Auditoria ([string]$sesUs.usuario) "usuario_creado" ("Creo el usuario " + $usrUs + " (" + $rolUs + ")") $null $null $true "PC" } catch {}
+                }
+            }
+            elseif (-not $global:usuariosPc.ContainsKey($kUs)) { $errUs = "Ese usuario no existe." }
+            elseif ($opUs -eq "editar") {
+                $uE = $global:usuariosPc[$kUs]
+                $rolE = ([string]$dUs.rol).Trim()
+                if ((-not $rolesValidos.Contains($rolE)) -and ($rolE -ne 'personalizado')) { $errUs = "Rol no valido." }
+                else {
+                    $anteriorRol = $uE.rol; $anteriorPerm = $uE.permisos; $anteriorActivo = $uE.activo
+                    $uE.rol = $rolE
+                    $permE = @{}
+                    if ($rolE -eq 'personalizado') { try { foreach ($pp in $dUs.permisos.PSObject.Properties) { $permE[[string]$pp.Name] = [bool]$pp.Value } } catch {} }
+                    $uE.permisos = $permE
+                    $nomE = ([string]$dUs.nombre).Trim(); if ($nomE) { if ($nomE.Length -gt 60) { $nomE = $nomE.Substring(0, 60) }; $uE.nombre = $nomE }
+                    if ($null -ne $dUs.activo) { $uE.activo = [bool]$dUs.activo }
+                    if (($kUs -eq [string]$sesUs.clave) -and (-not $uE.activo)) { $errUs = "No puedes desactivar tu propio usuario." }
+                    elseif (-not (Quedan-AdminsUsuarios $null $false)) { $errUs = "Tiene que quedar al menos un usuario activo que pueda gestionar usuarios." }
+                    if ($errUs) { $uE.rol = $anteriorRol; $uE.permisos = $anteriorPerm; $uE.activo = $anteriorActivo }
+                    else {
+                        if (-not $uE.activo) { foreach ($hk in @($global:sesionesPc.Keys)) { if ([string]$global:sesionesPc[$hk].usuario -eq $kUs) { [void]$global:sesionesPc.Remove($hk) } } }
+                        Guardar-UsuariosPc
+                        try { Registrar-Auditoria ([string]$sesUs.usuario) "usuario_editado" ("Cambio a " + $usrUs + ": rol " + $rolE + $(if ($uE.activo) { "" } else { ", desactivado" })) $null $null $true "PC" } catch {}
+                    }
+                }
+            }
+            elseif ($opUs -eq "clave") {
+                $claveN = [string]$dUs.clave
+                if (($claveN.Length -lt 8) -or ($claveN.Length -gt 100)) { $errUs = "La contrasena debe tener al menos 8 caracteres." }
+                else {
+                    Usuario-PonerClave $global:usuariosPc[$kUs] $claveN
+                    foreach ($hk in @($global:sesionesPc.Keys)) { if (([string]$global:sesionesPc[$hk].usuario -eq $kUs) -and ($kUs -ne [string]$sesUs.clave)) { [void]$global:sesionesPc.Remove($hk) } }
+                    Guardar-UsuariosPc
+                    try { Registrar-Auditoria ([string]$sesUs.usuario) "usuario_clave" ("Cambio la contrasena de " + $usrUs) $null $null $true "PC" } catch {}
+                }
+            }
+            elseif ($opUs -eq "borrar") {
+                if ($kUs -eq [string]$sesUs.clave) { $errUs = "No puedes borrar tu propio usuario." }
+                elseif (-not (Quedan-AdminsUsuarios $kUs $true)) { $errUs = "Tiene que quedar al menos un usuario activo que pueda gestionar usuarios." }
+                else {
+                    [void]$global:usuariosPc.Remove($kUs)
+                    foreach ($hk in @($global:sesionesPc.Keys)) { if ([string]$global:sesionesPc[$hk].usuario -eq $kUs) { [void]$global:sesionesPc.Remove($hk) } }
+                    Guardar-UsuariosPc
+                    try { Registrar-Auditoria ([string]$sesUs.usuario) "usuario_borrado" ("Borro al usuario " + $usrUs) $null $null $true "PC" } catch {}
+                }
+            }
+            else { $errUs = "Operacion no valida." }
+            if ($errUs) { Enviar-Json $context @{ ok = $false; error = $errUs } 400 }
+            else { Enviar-Json $context @{ ok = $true } 200 }
         } elseif ($method -eq "POST" -and $path -eq "/api/admin/entrar") {
             $dAdm = Leer-CuerpoJson $request
             $ipAdm = [string]$request.RemoteEndPoint.Address
             $localAdm = [System.Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address)
             $esperaAdm = 0
-            if (-not $localAdm) { $esperaAdm = Pos-Bloqueado $ipAdm }
-            if ($localAdm) {
+            $esperaAdm = Pos-Bloqueado $ipAdm
+            if ($localAdm -and $global:usuariosPc.Count -eq 0) {
                 Enviar-Json $context @{ ok = $true; local = $true } 200
             } elseif ($esperaAdm -gt 0) {
                 Enviar-Json $context @{ ok = $false; error = ("Demasiados intentos. Espera " + $esperaAdm + " segundos.") } 429
             } elseif ([string]::IsNullOrEmpty($global:posClaveHash)) {
                 Enviar-Json $context @{ ok = $false; error = "Primero hay que poner la clave de administrador en la PC (menu, PIN de vendedores)."; sinClave = $true } 409
-            } elseif ((-not $dAdm) -or ((Pos-Hash ([string]$dAdm.clave).Trim()) -ne $global:posClaveHash)) {
+            } elseif ((-not $dAdm) -or (-not (Clave-Admin-Coincide ([string]$dAdm.clave).Trim()))) {
                 Pos-Fallo $ipAdm
                 Enviar-Json $context @{ ok = $false; error = "Clave de administrador incorrecta." } 403
             } else {
@@ -26769,7 +27760,7 @@ while ($listener.IsListening) {
             } elseif ($clavePosN -and (($clavePosN.Length -lt 4) -or ($clavePosN.Length -gt 20))) {
                 Enviar-Json $context @{ ok = $false; error = "La clave debe tener de 4 a 20 caracteres." } 400
             } else {
-                $global:posClaveHash = if ($clavePosN) { Pos-Hash $clavePosN } else { "" }
+                $global:posClaveHash = if ($clavePosN) { Clave-Admin-Hash $clavePosN } else { "" }
                 $global:posTokens = @{}
                 $global:posIntentos = @{}
                 Guardar-Pos
@@ -26792,7 +27783,7 @@ while ($listener.IsListening) {
                 Enviar-Json $context @{ ok = $false; error = "Entra primero como vendedor." } 403
             } elseif (-not (Pin-Valido $vPosA $dPosA.pin)) {
                 Enviar-Json $context @{ ok = $false; error = "PIN incorrecto."; requierePin = $true } 403
-            } elseif ((Pos-Hash ([string]$dPosA.clave)) -ne $global:posClaveHash) {
+            } elseif (-not (Clave-Admin-Coincide ([string]$dPosA.clave))) {
                 Pos-Fallo $ipPosA
                 Enviar-Json $context @{ ok = $false; error = "Clave de administrador incorrecta." } 403
             } else {
@@ -27164,6 +28155,30 @@ while ($listener.IsListening) {
                 try {
                     $okCmp = Imprimir-Texto (Generar-TextoListaCompras @($dataCmp.items))
                     if ($okCmp) { Enviar-Json $context @{ ok = $true } } else { Enviar-Json $context @{ ok = $false; error = "Windows no confirmo la impresion." } 500 }
+                } catch {
+                    Enviar-Json $context @{ ok = $false; error = "$($_.Exception.Message)" } 500
+                }
+            }
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/transferencia/imprimir") {
+            # Imprime la "Orden de transferencia" (que bajar de cada almacen) en la termica. Solo desde la PC.
+            $dataTr = Leer-CuerpoJson $request
+            $nGr = 0; $nIt = 0
+            if ($dataTr) { foreach ($gg in @($dataTr.grupos)) { $nGr++; $nIt += @($gg.items).Count } }
+            if (-not (Es-PeticionPC $request)) {
+                Enviar-Json $context @{ ok = $false; error = "Solo se puede imprimir desde la PC." } 403
+            } elseif ($nIt -eq 0) {
+                Enviar-Json $context @{ ok = $false; error = "No hay articulos para bajar." } 400
+            } elseif ($nGr -gt 40 -or $nIt -gt 600) {
+                Enviar-Json $context @{ ok = $false; error = "La orden es demasiado grande." } 400
+            } else {
+                try {
+                    $numTr = Siguiente-NumeroTransferencia
+                    $dTr = @{ numero = $numTr; fecha = (Get-Date); grupos = @($dataTr.grupos) }
+                    $okTr = $false
+                    try { $okTr = [bool](Imprimir-ComprobanteGarantia $dTr "transf") } catch { $okTr = $false }
+                    if (-not $okTr) { $okTr = Imprimir-Texto (Generar-TextoOrdenTransferencia @($dataTr.grupos) $numTr) }
+                    if ($okTr) { Enviar-Json $context @{ ok = $true; numero = $numTr } } else { Enviar-Json $context @{ ok = $false; error = "Windows no confirmo la impresion." } 500 }
                 } catch {
                     Enviar-Json $context @{ ok = $false; error = "$($_.Exception.Message)" } 500
                 }
@@ -27567,7 +28582,7 @@ while ($listener.IsListening) {
             # Datos del recibo ya ordenados (negocio, logo, lineas, total) para armar el PDF en el telefono.
             $idRd = [int]$Matches[1]
             $pedidoRd = $global:pedidos | Where-Object { [int]$_.id -eq $idRd } | Select-Object -First 1
-            if (-not $pedidoRd) {
+            if ((-not $pedidoRd) -or (-not (Puede-VerPedido $request $pedidoRd))) {
                 Enviar-Json $context @{ ok = $false; error = "Pedido no encontrado" } 404
             } else {
                 $rcD = $global:reciboCfg
@@ -27596,7 +28611,7 @@ while ($listener.IsListening) {
             # Texto del recibo (el mismo del ticket) para que el movil lo convierta en PDF y lo comparta.
             $idRt = [int]$Matches[1]
             $pedidoRt = $global:pedidos | Where-Object { [int]$_.id -eq $idRt } | Select-Object -First 1
-            if (-not $pedidoRt) {
+            if ((-not $pedidoRt) -or (-not (Puede-VerPedido $request $pedidoRt))) {
                 Enviar-Json $context @{ ok = $false; error = "Pedido no encontrado" } 404
             } else {
                 try {
@@ -27610,7 +28625,7 @@ while ($listener.IsListening) {
         } elseif ($method -eq "POST" -and $path -match "^/api/pedidos/(\d+)/imprimir$") {
             $id = [int]$Matches[1]
             $pedido = $global:pedidos | Where-Object { [int]$_.id -eq $id }
-            if (-not $pedido) {
+            if ((-not $pedido) -or (-not (Puede-VerPedido $request $pedido))) {
                 Enviar-Respuesta -Context $context -Body (@{ ok = $false; error = "Pedido no encontrado" } | ConvertTo-Json) -ContentType "application/json; charset=utf-8" -StatusCode 404
             } else {
                 try {

@@ -1,0 +1,9 @@
+config/
+datos/
+respaldos/
+logs/
+fotos_catalogo/
+*.log
+config_axis.json
+pines_vendedores.json
+usuarios_pc.json
