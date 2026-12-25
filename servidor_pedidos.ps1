@@ -4361,7 +4361,7 @@ function Clave-Admin-Coincide([string]$plana) {
 function Permiso-PC-De-Ruta([string]$m, [string]$p) {
     if ($p -match '^/api/usuarios') { return 'pc.usuarios' }
     if ($m -eq 'POST') {
-        if ($p -match '^/api/(config|recibo/config|recibo/prueba|colores|series/config|respaldo/config|respaldo/ahora|catalogo/recargar|fotos/importar|fotos/subir|tienda/info|tienda/imprimir|red/fijar|red/dhcp)$') { return 'pc.config' }
+        if ($p -match '^/api/(config|recibo/config|recibo/prueba|colores|series/config|respaldo/config|respaldo/ahora|catalogo/recargar|fotos/importar|fotos/subir|red/fijar|red/dhcp|arqueo/config|arqueo/reiniciar)$') { return 'pc.config' }
         if ($p -match '^/api/instalacion/') { return 'pc.config' }
         if ($p -eq '/api/dia/cerrar') { return 'pc.caja' }
         if ($p -match '^/api/(gastos-cuentas|pos/clave)$') { return 'pc.caja' }
@@ -4372,7 +4372,7 @@ function Permiso-PC-De-Ruta([string]$m, [string]$p) {
         if ($p -match '^/api/costos(/axis)?$') { return 'pc.catalogo' }
         if ($p -match '^/api/(permisos|roles|mensajes/enviar|sinonimos)$') { return 'pc.vendedores' }
     } elseif ($m -eq 'GET') {
-        if ($p -match '^/api/(instalacion|instalacion/.*|respaldo)$') { return 'pc.config' }
+        if ($p -match '^/api/(instalacion|instalacion/.*|respaldo|arqueo/config)$') { return 'pc.config' }
         if ($p -match '^/api/(cuadre|cierre|gastos-cuentas|reportes/estatico)$') { return 'pc.caja' }
         if ($p -match '^/api/(reposicion|reposicion/almacenes|compras/sugerencias|proveedores|etiquetas/extra|minimos/axis|minimos/axis/columnas)$') { return 'pc.almacen' }
         if ($p -eq '/api/costos') { return 'pc.catalogo' }
@@ -4430,6 +4430,230 @@ function Pin-Fallo([string]$clave) {
     $n = 0
     if ($global:pinFallos.ContainsKey($clave)) { $n = [int]$global:pinFallos[$clave].n }
     $global:pinFallos[$clave] = @{ n = ($n + 1); hasta = (Get-Date).AddSeconds(60) }
+}
+# ------------------------------------------------------------------
+# ARQUEO COMPARTIDO: varios trabajadores cuentan a la vez y todos ven lo mismo.
+#  - Un solo trabajador carga el Excel / el JSON de la placa; el servidor lo reparte a los demas.
+#  - Cada conteo queda con el nombre del vendedor (usuario y PIN del servidor de vendedores).
+#  - Se activa / desactiva desde el panel de la PC (Menu > Arqueo compartido). Desactivado: la app funciona sola, como siempre.
+#  - La app se abre en  http://IP-DE-LA-PC:PUERTO/arqueo  (archivo arqueo.html junto a este script).
+# ------------------------------------------------------------------
+$arqueoPath = Join-Path $datosDir "arqueo_compartido.json"
+$global:arqueoActivo = $false
+$global:arqueoProductos = @{}
+$global:arqueoSeq = 0
+$global:arqueoEpoch = [string][DateTime]::Now.Ticks
+$global:arqueoLog = New-Object System.Collections.ArrayList
+$global:arqueoSucio = $false
+$global:arqueoUltGuardado = Get-Date
+function Arqueo-Guardar {
+    try {
+        $o = @{ activo = [bool]$global:arqueoActivo; epoch = [string]$global:arqueoEpoch; productos = $global:arqueoProductos }
+        Escribir-ArchivoConReintento -ruta $arqueoPath -contenido ($o | ConvertTo-Json -Depth 8) | Out-Null
+        $global:arqueoSucio = $false
+        $global:arqueoUltGuardado = Get-Date
+    } catch {}
+}
+function Arqueo-GuardarSiToca {
+    if ($global:arqueoSucio -and (((Get-Date) - $global:arqueoUltGuardado).TotalSeconds -ge 5)) { Arqueo-Guardar }
+}
+function Arqueo-Cargar {
+    try {
+        if (-not (Test-Path -LiteralPath $arqueoPath)) { return }
+        $raw = Get-Content -LiteralPath $arqueoPath -Raw -Encoding UTF8
+        if (-not $raw -or $raw.Trim().Length -eq 0) { return }
+        $o = $raw | ConvertFrom-Json
+        $global:arqueoActivo = [bool]$o.activo
+        if ($o.epoch) { $global:arqueoEpoch = [string]$o.epoch }
+        $tabla = @{}
+        if ($o.productos) {
+            foreach ($pr in $o.productos.PSObject.Properties) {
+                $h = @{}
+                foreach ($q in $pr.Value.PSObject.Properties) { $h[$q.Name] = $q.Value }
+                if ($null -eq $h['ajustes']) { $h['ajustes'] = @() } else { $h['ajustes'] = @($h['ajustes']) }
+                $tabla[$pr.Name] = $h
+            }
+        }
+        $global:arqueoProductos = $tabla
+    } catch {}
+}
+Arqueo-Cargar
+function Arqueo-Num($v) {
+    if ($null -eq $v -or "$v" -eq "") { return $null }
+    try { $d = [double]$v } catch { return $null }
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d) -or $d -lt 0 -or $d -gt 10000000) { return $null }
+    return [int][math]::Round($d)
+}
+function Arqueo-Texto($v, [int]$max) {
+    $s = (Texto-Seguro ([string]$v)).Trim()
+    if ($s.Length -gt $max) { $s = $s.Substring(0, $max) }
+    return $s
+}
+function Arqueo-Quien($request) {
+    $v = ""; $pn = ""
+    try { $v = [uri]::UnescapeDataString([string]$request.Headers["X-Vendedor"]).Trim() } catch { $v = "" }
+    try { $pn = [uri]::UnescapeDataString([string]$request.Headers["X-Pin"]) } catch { $pn = "" }
+    if (-not $v) { return $null }
+    if (-not (Pin-Valido $v $pn)) { return $null }
+    $nom = $v
+    try { $k = $v.ToLowerInvariant(); if ($global:pinesVendedores.ContainsKey($k) -and $global:pinesVendedores[$k].nombre) { $nom = [string]$global:pinesVendedores[$k].nombre } } catch {}
+    return $nom
+}
+function Arqueo-Salida($p) {
+    return @{
+        nombre = $p.nombre; codigo = $p.codigo; stockEsperado = $p.stockEsperado; precio = $p.precio
+        stockReal = $p.stockReal; stockCuarto = $p.stockCuarto; stockPlaca = $p.stockPlaca
+        horaConteo = $p.horaConteo; horaConteoCuarto = $p.horaConteoCuarto; horaConteoPlaca = $p.horaConteoPlaca
+        porCuarto = $p.porCuarto; porPlaca = $p.porPlaca; notas = $p.notas; ajustes = @($p.ajustes)
+    }
+}
+function Arqueo-SalidaTodos {
+    $m = @{}
+    foreach ($k in $global:arqueoProductos.Keys) { $m[$k] = Arqueo-Salida $global:arqueoProductos[$k] }
+    return $m
+}
+# Mezcla lo que manda un telefono con lo que ya hay. Devuelve $true si algo cambio.
+function Arqueo-FusionarProducto([string]$clave, $d, [string]$quien, [bool]$esSnapshot, [bool]$esImport) {
+    $cambio = $false
+    $p = $global:arqueoProductos[$clave]
+    if (-not $p) {
+        $p = @{ nombre = ""; codigo = ""; stockEsperado = $null; precio = $null; stockReal = $null; stockCuarto = $null; stockPlaca = $null
+                horaConteo = $null; horaConteoCuarto = $null; horaConteoPlaca = $null; hcC = ""; hcP = ""; porCuarto = ""; porPlaca = ""; notas = ""; ajustes = @() }
+        $cambio = $true
+    }
+    $nombres = @($d.PSObject.Properties.Name)
+    $ahoraIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+    $etq = $quien
+    if ($esImport) { $etq = $quien + " (JSON)" }
+    if ($nombres -contains 'nombre') { $nv = Arqueo-Texto $d.nombre 200; if ($nv -and $nv -ne $p.nombre) { $p.nombre = $nv; $cambio = $true } }
+    if ($nombres -contains 'codigo') { $nv = Arqueo-Texto $d.codigo 60; if ($nv -ne $p.codigo) { $p.codigo = $nv; $cambio = $true } }
+    if ($nombres -contains 'stockEsperado') { $nv = Arqueo-Num $d.stockEsperado; if ($null -ne $nv -and $nv -ne $p.stockEsperado) { $p.stockEsperado = $nv; $cambio = $true } }
+    if ($nombres -contains 'precio') {
+        $pv = $null
+        try { $pv = [math]::Round([double]$d.precio, 2) } catch { $pv = $null }
+        if ($null -ne $pv -and $pv -ge 0 -and $pv -le 100000000 -and $pv -ne $p.precio) { $p.precio = $pv; $cambio = $true }
+    }
+    foreach ($c in @(@('stockCuarto', 'horaConteoCuarto', 'hcC', 'porCuarto'), @('stockPlaca', 'horaConteoPlaca', 'hcP', 'porPlaca'))) {
+        if ($nombres -notcontains $c[0]) { continue }
+        $nv = Arqueo-Num $d.($c[0])
+        $hcIn = ""
+        if ($nombres -contains $c[1]) { $hcIn = [string]$d.($c[1]) }
+        # Solo se acepta un conteo real (no vacio) y mas nuevo que el que ya hay: asi un telefono que aun no se ha puesto al dia
+        # (con una casilla vieja o vacia) no le borra el numero a otro trabajador.
+        $acepta = $false
+        if ($null -ne $nv) {
+            if ($null -eq $p[$c[0]]) { $acepta = $true }
+            elseif ($hcIn -and ([string]::CompareOrdinal($hcIn, [string]$p[$c[2]]) -gt 0)) { $acepta = $true }
+        }
+        if ($acepta -and ($nv -ne $p[$c[0]])) {
+            $p[$c[0]] = $nv
+            $p[$c[2]] = $hcIn
+            if ($null -eq $nv) { $p[$c[1]] = $null; $p[$c[3]] = "" } else { $p[$c[1]] = $ahoraIso; $p[$c[3]] = $etq }
+            $cambio = $true
+        }
+    }
+    if ($nombres -contains 'ajustes') {
+        $actual = @($p.ajustes)
+        $firmas = @{}
+        foreach ($a in $actual) { $firmas[("{0}|{1}|{2}|{3}" -f $a.fecha, $a.tipo, $a.cantidad, $a.motivo)] = $true }
+        foreach ($a in @($d.ajustes)) {
+            if ($actual.Count -ge 300) { break }
+            $f = "{0}|{1}|{2}|{3}" -f $a.fecha, $a.tipo, $a.cantidad, $a.motivo
+            if (-not $firmas.ContainsKey($f)) {
+                $actual += @{ fecha = (Arqueo-Texto $a.fecha 40); tipo = (Arqueo-Texto $a.tipo 20); cantidad = (Arqueo-Num $a.cantidad); motivo = (Arqueo-Texto $a.motivo 200) }
+                $firmas[$f] = $true; $cambio = $true
+            }
+        }
+        $p.ajustes = $actual
+    }
+    if ($nombres -contains 'notas') {
+        $nn = Arqueo-Texto $d.notas 300
+        if ((-not $esSnapshot -and $nn -ne $p.notas) -or ($esSnapshot -and $nn -and -not $p.notas)) { $p.notas = $nn; $cambio = $true }
+    }
+    if ($cambio) {
+        $c1 = $p.stockCuarto; $p1 = $p.stockPlaca
+        if ($null -eq $c1 -and $null -eq $p1) { $p.stockReal = $null }
+        elseif ($null -ne $c1) { $p.stockReal = [int]$c1 + [int]$(if ($null -ne $p1) { $p1 } else { 0 }) }
+        else { $p.stockReal = $p1 }
+        $hs = @($p.horaConteoCuarto, $p.horaConteoPlaca) | Where-Object { $_ } | Sort-Object
+        $p.horaConteo = $(if ($hs) { @($hs)[-1] } else { $null })
+        $global:arqueoProductos[$clave] = $p
+    }
+    return $cambio
+}
+function Arqueo-AplicarMensaje($m, [string]$quien, [string]$origen) {
+    $tipo = [string]$m.tipo
+    $esImp = $false; try { $esImp = [bool]$m.import } catch { $esImp = $false }
+    $cambiados = @{}
+    $n = 0
+    if ($tipo -eq 'snapshot' -and $m.productos) {
+        foreach ($pr in $m.productos.PSObject.Properties) {
+            $n++; if ($n -gt 5000) { break }
+            $clave = [string]$pr.Name
+            if ($clave.Length -lt 1 -or $clave.Length -gt 200) { continue }
+            if (Arqueo-FusionarProducto $clave $pr.Value $quien $true $esImp) { $cambiados[$clave] = Arqueo-Salida $global:arqueoProductos[$clave] }
+        }
+    } elseif ($tipo -eq 'update' -and $m.clave -and $m.datos) {
+        $clave = [string]$m.clave
+        if ($clave.Length -ge 1 -and $clave.Length -le 200) {
+            if (Arqueo-FusionarProducto $clave $m.datos $quien $false $false) { $cambiados[$clave] = Arqueo-Salida $global:arqueoProductos[$clave] }
+        }
+    }
+    if ($cambiados.Count -gt 0) {
+        $global:arqueoSeq++
+        [void]$global:arqueoLog.Add(@{ seq = $global:arqueoSeq; origen = $origen; tipo = 'snapshot'; productos = $cambiados })
+        while ($global:arqueoLog.Count -gt 400) { $global:arqueoLog.RemoveAt(0) }
+        $global:arqueoSucio = $true
+        Arqueo-GuardarSiToca
+    }
+    return $cambiados
+}
+function Generar-TextoArqueo($d, [string]$quien) {
+    $ancho = [int]$global:reciboCfg.ancho
+    $sep = ("-" * $ancho)
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $grande = Modo-Impresora 24
+    $normal = Modo-Impresora 0
+    $sb = New-Object System.Text.StringBuilder
+    if ($global:reciboCfg.estilo) { [void]$sb.Append(([string][char]27) + "@") }
+    [void]$sb.AppendLine($grande + (Centrar "ARQUEO DE STOCK" $ancho) + $normal)
+    [void]$sb.AppendLine((Centrar "RESUMEN DE CONTEO" $ancho))
+    [void]$sb.AppendLine($sep)
+    [void]$sb.AppendLine("FECHA: " + (Get-Date).ToString("dd/MM/yyyy HH:mm", $inv))
+    [void]$sb.AppendLine("Impreso por: " + (Arqueo-Texto $quien 30))
+    [void]$sb.AppendLine($sep)
+    $r = $d.resumen
+    [void]$sb.AppendLine("Productos: " + (Arqueo-Num $r.total))
+    [void]$sb.AppendLine("Contados: " + (Arqueo-Num $r.contados) + "   Sin contar: " + (Arqueo-Num $r.sinContar))
+    [void]$sb.AppendLine("Con diferencia: " + (Arqueo-Num $r.difs))
+    [void]$sb.AppendLine("Faltante total: " + (Arqueo-Num $r.faltante) + " u.")
+    [void]$sb.AppendLine("Sobrante total: " + (Arqueo-Num $r.sobrante) + " u.")
+    $pu = @($d.porUsuario)
+    if ($pu.Count -gt 0) {
+        [void]$sb.AppendLine($sep)
+        [void]$sb.AppendLine("QUIEN CONTO (casillas)")
+        $k = 0
+        foreach ($u in $pu) { $k++; if ($k -gt 30) { break }; [void]$sb.AppendLine((Arqueo-Texto $u.nombre 24) + ": " + (Arqueo-Num $u.cantidad)) }
+    }
+    $ls = @($d.lineas)
+    if ($ls.Count -gt 0) {
+        [void]$sb.AppendLine($sep)
+        [void]$sb.AppendLine("DIFERENCIAS (sist / cont / dif)")
+        $k = 0
+        foreach ($l in $ls) {
+            $k++; if ($k -gt 400) { break }
+            foreach ($t in @(Partir-Texto ((Arqueo-Texto $l.n 90)) $ancho)) { [void]$sb.AppendLine($t) }
+            $dif = [int](Arqueo-Num ([math]::Abs([double]$l.dif)))
+            $sg = $(if ([double]$l.dif -lt 0) { "-" } elseif ([double]$l.dif -gt 0) { "+" } else { "" })
+            [void]$sb.AppendLine("  " + (Arqueo-Num $l.esp) + " / " + (Arqueo-Num $l.real) + " / " + $sg + $dif)
+            $por = Arqueo-Texto $l.por 40
+            if ($por) { [void]$sb.AppendLine("  Conto: " + $por) }
+        }
+    }
+    [void]$sb.AppendLine($sep)
+    [void]$sb.AppendLine((Centrar "SISTEMA DE CONTROL INTERNO" $ancho))
+    [void]$sb.Append("`n`n`n`n")
+    return (Quitar-Acentos ($sb.ToString()))
 }
 # Cobrar un pedido pendiente desde la caja (PC) exige la clave de administrador (la misma de "PIN de vendedores"). Sin clave definida no se pide.
 function Estado-ClaveAdminCobro($request, $data) {
@@ -8767,6 +8991,7 @@ TT.iniciar('pc');
           <button data-func="etiquetas" class="btn-toggle" onclick="window.open('/etiquetas', '_blank')">Etiquetas y codigos de barra (F4)</button>
           <button class="btn-toggle" onclick="abrirDevolucion()">Ticket de devolucion / garantia (F7)</button>
           <button class="btn-toggle" onclick="cerrarMenuPC(); abrirSeries();">Series y garantia de lo vendido</button>
+          <button class="btn-toggle" onclick="cerrarMenuPC(); abrirArqueoPC();">Arqueo compartido (inventario)</button>
           <button data-func="metricas" class="btn-toggle" onclick="window.open('/metricas', '_blank')">Ver metricas (F8)</button>
         </div>
       </div>
@@ -11931,6 +12156,36 @@ TT.iniciar('pc');
     const PC_CAJA = 'background:var(--tt-0f172a,#0f172a); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:9px 10px; margin-bottom:7px; font-size:13px; line-height:1.45;';
     const PC_AREA = 'width:100%; background:var(--tt-0f172a,#0f172a); color:var(--tt-e2e8f0,#e2e8f0); border:1px solid var(--tt-334155,#334155); border-radius:8px; padding:8px; font-size:13px; margin-bottom:8px;';
 
+    // ---- Arqueo compartido (varios trabajadores contando a la vez) ----
+    async function abrirArqueoPC() {
+      const c = pcModal('arqModal', 'Arqueo compartido (inventario)');
+      c.innerHTML = '<div style="color:#94a3b8;">Cargando...</div>';
+      const r = await pcApi('/api/arqueo/config');
+      if (!r.ok) { c.innerHTML = '<div style="color:#fca5a5;">' + escaparHtml(r.d.error || 'No se pudo leer.') + '</div>'; return; }
+      const d = r.d;
+      const puerto = location.port ? (':' + location.port) : '';
+      const ips = (d.ips && d.ips.length) ? d.ips : [location.hostname];
+      let h = '<div style="' + PC_CAJA + '"><label style="display:flex; gap:8px; align-items:center; font-size:14px; font-weight:700; cursor:pointer;"><input type="checkbox" id="arqAct" ' + (d.activo ? 'checked' : '') + ' onchange="arqCambiar(this.checked)"> Activar el conteo compartido</label>' +
+        '<div style="color:#94a3b8; margin-top:4px;">Activado: todos los trabajadores que abran la app de Arqueo cuentan sobre la misma lista, cada conteo queda con el nombre de quien lo hizo (usuario y PIN del servidor de vendedores) y se puede imprimir el resumen en la térmica. Desactivado: la app funciona sola en cada teléfono, como siempre.</div></div>';
+      h += '<div style="' + PC_CAJA + '"><b>Dirección para los trabajadores</b><br>' +
+        ips.map(function (ip) { return '<code style="font-size:14px;">http://' + escaparHtml(ip) + puerto + '/arqueo</code>'; }).join('<br>') +
+        (d.archivo ? '' : '<div style="color:#fca5a5; margin-top:6px;">⚠ Falta el archivo <b>arqueo.html</b> junto al servidor.</div>') + '</div>';
+      h += '<div style="' + PC_CAJA + '"><b>Cómo se usa</b><br>1) Uno solo abre la app, carga el Excel del sistema y el JSON de la placa (Importar cantidades).<br>2) Los demás abren la dirección, eligen su usuario, ponen su PIN y ya ven todo.<br>3) Cada quien cuenta; los cambios aparecen en todos en pocos segundos.<br>4) En la pestaña Arqueo hay un botón para imprimir el resumen.</div>';
+      h += '<div style="' + PC_CAJA + '">Ahora hay <b>' + (d.productos || 0) + '</b> producto(s) compartidos, <b>' + (d.contados || 0) + '</b> ya contados. ' +
+        '<button style="' + PC_BTN + ' background:#b91c1c;" onclick="arqReiniciar()">Empezar un conteo nuevo (borra lo compartido)</button></div>';
+      c.innerHTML = h;
+    }
+    async function arqCambiar(v) {
+      const r = await pcApi('/api/arqueo/config', { activo: !!v });
+      if (!r.ok) { alert(r.d.error || 'No se pudo cambiar.'); }
+      abrirArqueoPC();
+    }
+    async function arqReiniciar() {
+      if (!confirm('¿Empezar un conteo nuevo? Se borran los conteos compartidos y los teléfonos conectados se limpian al sincronizar.')) return;
+      const r = await pcApi('/api/arqueo/reiniciar', {});
+      alert(r.ok ? 'Listo: conteo compartido reiniciado.' : (r.d.error || 'No se pudo reiniciar.'));
+      abrirArqueoPC();
+    }
     // ---- Series y garantia (se llena desde el movil al armar el pedido) ----
     let serTimer = null;
     function abrirSeries() {
@@ -24538,10 +24793,10 @@ while ($listener.IsListening) {
     # ---- CORS: solo para la app APK del vendedor (su origen es http://localhost) ----
     try {
         $orig = [string]$request.Headers["Origin"]
-        if ($orig -eq "http://localhost" -or $orig -eq "https://localhost" -or $orig -eq "capacitor://localhost") {
+        if ($orig -eq "http://localhost" -or $orig -eq "https://localhost" -or $orig -eq "capacitor://localhost" -or ($orig -eq "null" -and ($path.StartsWith("/api/arqueo/") -or $path -eq "/api/estado" -or $path -eq "/api/actualizar"))) {
             $context.Response.Headers["Access-Control-Allow-Origin"] = $orig
             $context.Response.Headers["Vary"] = "Origin"
-            $context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Vendedor, X-Pos-Token, X-Clave-Caja"
+            $context.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Vendedor, X-Pin, X-Admin-Token, X-Pos-Token, X-Clave-Caja"
             $context.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
             $context.Response.Headers["Access-Control-Expose-Headers"] = "X-Nombre-Archivo, X-Nombre-Archivo-Enc"
             $context.Response.Headers["Access-Control-Allow-Private-Network"] = "true"
@@ -24669,7 +24924,7 @@ while ($listener.IsListening) {
                 if ($cuerpoT.info) { foreach ($pr in $cuerpoT.info.PSObject.Properties) {
                     if ($pr.Name -notmatch '^[A-Za-z0-9_]{1,30}$') { continue }
                     $vT = $pr.Value
-                    if ($vT -is [string] -and $vT.Length -gt 500) { $vT = $vT.Substring(0, 500) }
+                    if ($vT -is [string] -and $vT.Length -gt 4000) { $vT = $vT.Substring(0, 4000) }
                     $hT[$pr.Name] = $vT
                 } }
                 foreach ($qT in @("logo", "portada")) {
@@ -27585,6 +27840,118 @@ while ($listener.IsListening) {
                     Enviar-Json $context @{ ok = $false; error = "$($_.Exception.Message)" } 500
                 }
             }
+
+        } elseif ($method -eq "GET" -and $path -eq "/arqueo") {
+            # La app de Arqueo de Stock (archivo arqueo.html junto a este script).
+            $rutaArq = Join-Path $scriptDir "arqueo.html"
+            if (Test-Path -LiteralPath $rutaArq) {
+                Enviar-Respuesta -Context $context -Body ([System.IO.File]::ReadAllText($rutaArq, [System.Text.Encoding]::UTF8))
+            } else {
+                Enviar-Respuesta -Context $context -Body "<html><meta charset='utf-8'><body style='font-family:sans-serif;padding:24px'><h2>Falta arqueo.html</h2><p>Copia el archivo <b>arqueo.html</b> (la app de Arqueo de Stock) en la misma carpeta del servidor y recarga esta pagina.</p></body></html>" -StatusCode 404
+            }
+
+        } elseif ($method -eq "GET" -and $path -eq "/api/arqueo/estado-publico") {
+            $nomsArq = @()
+            try { foreach ($kA in $global:pinesVendedores.Keys) { $nA = [string]$global:pinesVendedores[$kA].nombre; if (-not $nA) { $nA = [string]$kA }; $nomsArq += $nA } } catch {}
+            Enviar-Json $context @{ ok = $true; activo = [bool]$global:arqueoActivo; vendedores = @($nomsArq | Sort-Object) } 200
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/arqueo/entrar") {
+            $dEnt = Leer-CuerpoJson $request
+            $vEnt = ""; $pEnt = ""
+            if ($dEnt) { $vEnt = ([string]$dEnt.vendedor).Trim(); $pEnt = [string]$dEnt.pin }
+            if (-not $global:arqueoActivo) {
+                Enviar-Json $context @{ ok = $false; error = "El arqueo compartido esta desactivado."; activo = $false } 423
+            } elseif ($vEnt -and (Pin-Valido $vEnt $pEnt)) {
+                Enviar-Json $context @{ ok = $true } 200
+            } else {
+                Enviar-Json $context @{ ok = $false; error = "Usuario o PIN incorrecto."; requierePin = $true } 403
+            }
+
+        } elseif ($method -eq "GET" -and $path -eq "/api/estado") {
+            if (-not $global:arqueoActivo) {
+                Enviar-Json $context @{ ok = $false; activo = $false; error = "El arqueo compartido esta desactivado." } 423
+            } elseif (-not (Arqueo-Quien $request)) {
+                Enviar-Json $context @{ ok = $false; error = "Identificate con tu usuario y PIN."; requierePin = $true } 403
+            } else {
+                Arqueo-GuardarSiToca
+                Enviar-Json $context @{ ok = $true; activo = $true; epoch = [string]$global:arqueoEpoch; seq = [int]$global:arqueoSeq; productos = (Arqueo-SalidaTodos) } 200 8
+            }
+
+        } elseif ($method -eq "GET" -and $path -eq "/api/arqueo/cambios") {
+            if (-not $global:arqueoActivo) {
+                Enviar-Json $context @{ ok = $false; activo = $false } 423
+            } elseif (-not (Arqueo-Quien $request)) {
+                Enviar-Json $context @{ ok = $false; error = "Identificate con tu usuario y PIN."; requierePin = $true } 403
+            } else {
+                Arqueo-GuardarSiToca
+                $desdeArq = 0; try { $desdeArq = [int]$request.QueryString["desde"] } catch { $desdeArq = 0 }
+                $epochArq = [string]$request.QueryString["epoch"]
+                $primero = $(if ($global:arqueoLog.Count -gt 0) { [int]$global:arqueoLog[0].seq } else { $global:arqueoSeq + 1 })
+                if ($epochArq -ne [string]$global:arqueoEpoch -or ($desdeArq -lt ($primero - 1) -and $desdeArq -lt $global:arqueoSeq)) {
+                    Enviar-Json $context @{ ok = $true; resync = $true; epoch = [string]$global:arqueoEpoch; seq = [int]$global:arqueoSeq; productos = (Arqueo-SalidaTodos) } 200 8
+                } else {
+                    $msgsArq = @()
+                    foreach ($eA in @($global:arqueoLog)) { if ([int]$eA.seq -gt $desdeArq) { $msgsArq += $eA } }
+                    Enviar-Json $context @{ ok = $true; epoch = [string]$global:arqueoEpoch; seq = [int]$global:arqueoSeq; mensajes = @($msgsArq) } 200 8
+                }
+            }
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/actualizar") {
+            if (-not $global:arqueoActivo) {
+                Enviar-Json $context @{ ok = $false; activo = $false; error = "El arqueo compartido esta desactivado." } 423
+            } else {
+                $quienArq = Arqueo-Quien $request
+                if (-not $quienArq) {
+                    Enviar-Json $context @{ ok = $false; error = "Identificate con tu usuario y PIN."; requierePin = $true } 403
+                } else {
+                    try {
+                        $mArq = Leer-CuerpoJson $request
+                        $camb = Arqueo-AplicarMensaje $mArq $quienArq ([string]$mArq.origen)
+                        Enviar-Json $context @{ ok = $true; seq = [int]$global:arqueoSeq; merged = $camb } 200 8
+                    } catch {
+                        Enviar-Json $context @{ ok = $false; error = "$($_.Exception.Message)" } 400
+                    }
+                }
+            }
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/arqueo/imprimir") {
+            $quienImp = Arqueo-Quien $request
+            if (-not $quienImp) {
+                Enviar-Json $context @{ ok = $false; error = "Identificate con tu usuario y PIN."; requierePin = $true } 403
+            } else {
+                try {
+                    $dImp = Leer-CuerpoJson $request
+                    $okImp = Imprimir-Texto (Generar-TextoArqueo $dImp $quienImp)
+                    if ($okImp) { Enviar-Json $context @{ ok = $true } 200 } else { Enviar-Json $context @{ ok = $false; error = "Windows no confirmo la impresion." } 500 }
+                } catch {
+                    Enviar-Json $context @{ ok = $false; error = "$($_.Exception.Message)" } 500
+                }
+            }
+
+        } elseif ($method -eq "GET" -and $path -eq "/api/arqueo/config") {
+            $ipsArq = @()
+            try { $ipsArq = @([System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.ToString() }) } catch {}
+            $conArq = 0; foreach ($kq in $global:arqueoProductos.Keys) { if ($null -ne $global:arqueoProductos[$kq].stockReal) { $conArq++ } }
+            Enviar-Json $context @{ ok = $true; activo = [bool]$global:arqueoActivo; productos = [int]$global:arqueoProductos.Count; contados = $conArq; ips = $ipsArq; archivo = [bool](Test-Path -LiteralPath (Join-Path $scriptDir "arqueo.html")) } 200
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/arqueo/config") {
+            $dCfgA = Leer-CuerpoJson $request
+            if ($dCfgA -and $null -ne $dCfgA.activo) {
+                $global:arqueoActivo = [bool]$dCfgA.activo
+                Arqueo-Guardar
+                try { Registrar-Auditoria "PC" "ARQUEO" ("Arqueo compartido " + $(if ($global:arqueoActivo) { "activado" } else { "desactivado" })) $null 0 $false "pc" } catch {}
+            }
+            Enviar-Json $context @{ ok = $true; activo = [bool]$global:arqueoActivo } 200
+
+        } elseif ($method -eq "POST" -and $path -eq "/api/arqueo/reiniciar") {
+            # Empieza un conteo nuevo: borra los conteos compartidos; los telefonos se limpian solos al sincronizar.
+            $global:arqueoProductos = @{}
+            $global:arqueoSeq = 0
+            $global:arqueoLog = New-Object System.Collections.ArrayList
+            $global:arqueoEpoch = [string][DateTime]::Now.Ticks
+            Arqueo-Guardar
+            try { Registrar-Auditoria "PC" "ARQUEO" "Arqueo compartido reiniciado" $null 0 $false "pc" } catch {}
+            Enviar-Json $context @{ ok = $true } 200
 
         } elseif ($method -eq "POST" -and $path -eq "/api/etiquetas/imprimir") {
             # Imprime etiquetas en la misma termica del ticket (RAW / ESC-POS). Solo desde la PC.
