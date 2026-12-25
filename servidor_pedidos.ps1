@@ -27859,6 +27859,7 @@ while ($listener.IsListening) {
             $dEnt = Leer-CuerpoJson $request
             $vEnt = ""; $pEnt = ""
             if ($dEnt) { $vEnt = ([string]$dEnt.vendedor).Trim(); $pEnt = [string]$dEnt.pin }
+            if (-not $vEnt) { try { $vEnt = [uri]::UnescapeDataString([string]$request.Headers["X-Vendedor"]).Trim(); $pEnt = [uri]::UnescapeDataString([string]$request.Headers["X-Pin"]) } catch { $vEnt = ""; $pEnt = "" } }
             if (-not $global:arqueoActivo) {
                 Enviar-Json $context @{ ok = $false; error = "El arqueo compartido esta desactivado."; activo = $false } 423
             } elseif ($vEnt -and (Pin-Valido $vEnt $pEnt)) {
